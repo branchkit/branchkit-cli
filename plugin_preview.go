@@ -56,6 +56,14 @@ type previewResult struct {
 	// reads plugin.json at the tag, the install the one inside the tarball,
 	// and the two are different files.
 	ConsentDigest string `json:"consent_digest"`
+	// Judged: the running app answered how it will treat each request
+	// (consent_judge.go). False is the safe view: nothing shown as the
+	// plugin's own, every new grant as arriving on. Unjudged then says why
+	// the app could not be asked, so the panel can tell the person what the
+	// terminal is told (noteUnjudged). A reader that predates the field
+	// sees neither and shows the same disclosures without the reason.
+	Judged   bool   `json:"judged"`
+	Unjudged string `json:"unjudged,omitempty"`
 	// Update is present when this plugin is already installed: the consent
 	// DIFF against the manifest the install would replace. The settings
 	// panel renders this above the full summary — standing consent covers
@@ -246,6 +254,17 @@ func ownEffectChange(marker, label string, expands *bool) previewChange {
 	}
 }
 
+// setJudged records whether the app's answer shaped this preview: m is the
+// manifest the disclosures were built from, why the error judged or
+// judgedUpdate returned with it.
+func (r *previewResult) setJudged(m PluginManifest, why error) {
+	r.Judged = m.judgement != nil
+	r.Unjudged = ""
+	if !r.Judged && why != nil {
+		r.Unjudged = why.Error()
+	}
+}
+
 func cmdPreview(source string) {
 	if isShortName(source) {
 		resolved, err := resolveShortName(source)
@@ -283,10 +302,11 @@ func cmdPreview(source string) {
 	// follows asks the same question of the same manifest, so its consent
 	// digest matches this one.
 	old, installed, _ := approvedManifest(manifest.ID, filepath.Join(userPluginsDir(), manifest.ID))
+	var unjudged error
 	if installed {
-		manifest, old, _ = judgedUpdate(manifest, old, repo)
+		manifest, old, unjudged = judgedUpdate(manifest, old, repo)
 	} else {
-		manifest, _ = judged(manifest, repo)
+		manifest, unjudged = judged(manifest, repo)
 	}
 
 	// Check blocklist
@@ -328,6 +348,7 @@ func cmdPreview(source string) {
 		Capabilities:  manifest.Requires.Capabilities,
 		ConsentDigest: consentDigest(manifest),
 	}
+	result.setJudged(manifest, unjudged)
 
 	// Already installed → attach the consent diff, same basis as the
 	// install path's confirmUpdate: the manifest the person approved for

@@ -257,6 +257,7 @@
   "source": "github.com/example/golden",
   "tag": "v2.0.0",
   "consent_digest": "2716b1636adc48f6a08147e47d9fe061959bbb8fc054f35ed30ccc7a711ddbec",
+  "judged": true,
   "update": {
     "installed_version": "1.0.0",
     "added": [

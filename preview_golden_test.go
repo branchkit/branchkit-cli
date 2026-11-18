@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,6 +18,10 @@ import (
 //
 // Regenerate: UPDATE_GOLDEN=1 go test -run TestPreviewGolden .
 const goldenPreviewPath = "testdata/install_preview.golden.json"
+
+// goldenUnjudgedPreviewPath is the same preview when the app could not be
+// asked: the safe view, saying so and why.
+const goldenUnjudgedPreviewPath = "testdata/install_preview_unjudged.golden.json"
 
 const goldenOldManifest = `{
 	"id": "golden", "name": "Golden", "version": "1.0.0",
@@ -109,6 +114,52 @@ func goldenJudgement(m PluginManifest) PluginManifest {
 func TestPreviewGolden(t *testing.T) {
 	oldM := goldenJudgement(parseManifest(t, goldenOldManifest))
 	newM := goldenJudgement(parseManifest(t, goldenNewManifest))
+	result := goldenPreview(oldM, newM, nil)
+	if !result.Judged || result.Unjudged != "" {
+		t.Errorf("the app answered, yet judged=%v unjudged=%q", result.Judged, result.Unjudged)
+	}
+
+	// The fixture must exercise every axis, or an axis added later could
+	// travel untested.
+	seen := map[string]bool{}
+	for _, d := range result.Disclosures {
+		seen[d.Axis] = true
+	}
+	for _, ax := range consentAxes {
+		if !seen[ax.name] {
+			t.Errorf("the golden manifest declares nothing on axis %q — add it so the app's panel test renders it", ax.name)
+		}
+	}
+	if !seen["run"] {
+		t.Error("the golden manifest has no run command")
+	}
+
+	compareGolden(t, goldenPreviewPath, result)
+}
+
+// The app could not be asked: the preview is the safe view (no collection
+// the plugin's own, every new grant arriving on) and says so, with the
+// reason, so the install panel can tell the person why.
+func TestPreviewGoldenWhenTheAppCouldNotBeAsked(t *testing.T) {
+	why := errors.New("the app answered 413: manifest too large to judge")
+	result := goldenPreview(parseManifest(t, goldenOldManifest), parseManifest(t, goldenNewManifest), why)
+	if result.Judged || result.Unjudged != why.Error() {
+		t.Errorf("unasked, yet judged=%v unjudged=%q", result.Judged, result.Unjudged)
+	}
+	if !result.Update.GrantsArriveOn {
+		t.Error("unasked, grants count as arriving on")
+	}
+	for _, d := range result.Disclosures {
+		if d.Axis == "own_collections" || d.Axis == "always_events" {
+			t.Errorf("unasked, nothing is the plugin's own, yet axis %q is disclosed", d.Axis)
+		}
+	}
+	compareGolden(t, goldenUnjudgedPreviewPath, result)
+}
+
+// goldenPreview builds the preview cmdPreview prints for an update from
+// oldM to newM; why is what judging them returned.
+func goldenPreview(oldM, newM PluginManifest, why error) previewResult {
 	up := previewDiff(oldM, newM, grantsArriveOn(newM))
 	result := previewResult{
 		PreviewFormat: previewFormat,
@@ -127,41 +178,31 @@ func TestPreviewGolden(t *testing.T) {
 		ConsentDigest: consentDigest(newM),
 		Update:        &up,
 	}
+	result.setJudged(newM, why)
+	return result
+}
 
-	// The fixture must exercise every axis, or an axis added later could
-	// travel untested.
-	seen := map[string]bool{}
-	for _, d := range result.Disclosures {
-		seen[d.Axis] = true
-	}
-	for _, ax := range consentAxes {
-		if !seen[ax.name] {
-			t.Errorf("the golden manifest declares nothing on axis %q — add it so the app's panel test renders it", ax.name)
-		}
-	}
-	if !seen["run"] {
-		t.Error("the golden manifest has no run command")
-	}
-
+func compareGolden(t *testing.T, path string, result previewResult) {
+	t.Helper()
 	got, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		if err := os.MkdirAll(filepath.Dir(goldenPreviewPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(goldenPreviewPath, got, 0o644); err != nil {
+		if err := os.WriteFile(path, got, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	want, err := os.ReadFile(goldenPreviewPath)
+	want, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("%v — regenerate with UPDATE_GOLDEN=1 go test -run TestPreviewGolden .", err)
 	}
 	if !bytes.Equal(bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n")), got) {
-		t.Fatalf("the install preview no longer matches %s — if the change is meant, regenerate with UPDATE_GOLDEN=1 go test -run TestPreviewGolden . and check the app's panel test still passes\n\ngot:\n%s", goldenPreviewPath, got)
+		t.Fatalf("the install preview no longer matches %s — if the change is meant, regenerate with UPDATE_GOLDEN=1 go test -run TestPreviewGolden . and check the app's panel test still passes\n\ngot:\n%s", path, got)
 	}
 }
