@@ -268,3 +268,56 @@ func TestLocalInstallRecordsItsOwnSource(t *testing.T) {
 		t.Fatalf("source = %q, want %s%s", meta.Source, localSourcePrefix, src)
 	}
 }
+
+// --expect-consent holds a local folder as it holds a release: a folder
+// whose manifest shows a different panel than the digest names installs
+// nothing, whatever --yes says. The flag used to be read only on the
+// GitHub release path.
+func TestLocalInstallIsHeldToTheExpectedConsent(t *testing.T) {
+	t.Setenv("BRANCHKIT_APP_SUPPORT", t.TempDir())
+	prevYes, prevExpect := installAssumeYes, installExpectConsent
+	installAssumeYes = true
+	t.Cleanup(func() { installAssumeYes, installExpectConsent = prevYes, prevExpect })
+
+	reviewed := t.TempDir()
+	os.WriteFile(filepath.Join(reviewed, "plugin.json"),
+		[]byte(`{"id":"weather","name":"Weather","version":"1.0.0"}`), 0o644)
+	m, err := readManifest(filepath.Join(reviewed, "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	installExpectConsent = consentDigest(judgeInstall(m, localSourcePrefix+reviewed).next)
+
+	// The folder asks for more than the reviewed panel showed.
+	more := t.TempDir()
+	os.WriteFile(filepath.Join(more, "plugin.json"),
+		[]byte(`{"id":"weather","name":"Weather","version":"1.0.0","requires":{"privileges":["clipboard"]}}`), 0o644)
+	err = installFromLocal(more)
+	if err == nil || !strings.Contains(err.Error(), "--expect-consent") || !strings.Contains(err.Error(), "folder") {
+		t.Fatalf("want a refusal naming the folder and the flag, got %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(userPluginsDir(), "weather")); serr == nil {
+		t.Fatal("a refused folder was installed")
+	}
+	if _, ok := readSourceMeta("weather"); ok {
+		t.Fatal("a refused folder left an install record")
+	}
+	// The same refusal before a build would run.
+	if err := checkExpectedConsentAt(more, localSourcePrefix+more, localFolderOf); err == nil {
+		t.Fatal("the pre-build check let the folder through")
+	}
+
+	// The folder that was reviewed installs.
+	if err := installFromLocal(reviewed); err != nil {
+		t.Fatalf("the reviewed folder was refused: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(userPluginsDir(), "weather", "plugin.json")); serr != nil {
+		t.Fatalf("the reviewed folder was not installed: %v", serr)
+	}
+
+	// No flag, no check.
+	installExpectConsent = ""
+	if err := checkExpectedConsentAt(more, localSourcePrefix+more, localFolderOf); err != nil {
+		t.Fatalf("no --expect-consent, yet: %v", err)
+	}
+}

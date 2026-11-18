@@ -44,6 +44,12 @@ func cmdInstall(source string, build bool, force bool) {
 		// installer, which tried to `git clone` the path.
 		if build {
 			abs, aerr := filepath.Abs(expandHome(source))
+			// Before the build runs: a folder the caller did not review
+			// should not get to run its build either. installFromLocal
+			// checks again, since the build may rewrite the manifest.
+			if aerr == nil {
+				aerr = checkExpectedConsentAt(abs, localSourcePrefix+abs, localFolderOf)
+			}
 			if aerr == nil {
 				aerr = buildPluginDir(abs, hostTarget())
 			}
@@ -87,6 +93,13 @@ func expandHome(source string) string {
 
 // --- Local install ---
 
+// What a refused --expect-consent names, for a manifest that is not a
+// release's: formats for checkExpectedConsentOf, taking the plugin's name.
+const (
+	localFolderOf = "the folder's copy of %s"
+	sourceBuildOf = "this source build of %s"
+)
+
 func installFromLocal(source string) error {
 	manifestPath, err := findManifest(source)
 	if err != nil {
@@ -112,7 +125,11 @@ func installFromLocal(source string) error {
 		source = abs
 	}
 	targetDir := filepath.Join(userPluginsDir(), manifest.ID)
-	if err := confirmConsent(judgeInstall(manifest, localSourcePrefix+source)); err != nil {
+	subject := judgeInstall(manifest, localSourcePrefix+source)
+	if err := checkExpectedConsentOf(subject.next, localFolderOf); err != nil {
+		return err
+	}
+	if err := confirmConsent(subject); err != nil {
 		return err
 	}
 	// Computed from the folder being copied, not from the copy: see
@@ -346,6 +363,14 @@ func installFromSource(source string) error {
 		return fmt.Errorf("no plugin.json found in repository root")
 	}
 
+	// Held to --expect-consent before the build runs, and again after it
+	// (the build may rewrite the manifest): see checkExpectedConsentAt.
+	repo := fmt.Sprintf("%s/%s", parsed.Owner, parsed.Repo)
+	if err := checkExpectedConsentAt(tempDir, repo, sourceBuildOf); err != nil {
+		os.RemoveAll(tempDir)
+		return err
+	}
+
 	// Detect build system and build
 	switch {
 	case fileExists(filepath.Join(tempDir, "go.mod")):
@@ -395,7 +420,12 @@ func installFromSource(source string) error {
 	// plugins directory. This path used to install without ever printing
 	// the disclosure, let alone asking.
 	targetDir := filepath.Join(userPluginsDir(), manifest.ID)
-	if err := confirmConsent(judgeInstall(manifest, fmt.Sprintf("%s/%s", parsed.Owner, parsed.Repo))); err != nil {
+	subject := judgeInstall(manifest, repo)
+	if err := checkExpectedConsentOf(subject.next, sourceBuildOf); err != nil {
+		os.RemoveAll(tempDir)
+		return err
+	}
+	if err := confirmConsent(subject); err != nil {
 		os.RemoveAll(tempDir)
 		return err
 	}

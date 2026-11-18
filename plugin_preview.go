@@ -389,6 +389,37 @@ func checkExpectedConsent(m PluginManifest, expected string) error {
 	return fmt.Errorf("this release of %s asks for something its preview did not show; nothing was installed. Open it again to review what it asks for now", m.Name)
 }
 
+// checkExpectedConsentAt holds a folder (a local install, or a clone about
+// to be built) to --expect-consent: its plugin.json, judged as an install
+// from source would be, must show the panel the digest names. The flag is
+// accepted for every install, so every install path checks it; one that did
+// not would install something the caller never reviewed while appearing to
+// honour the request. what names the folder in the refusal. A no-op when
+// the flag was not passed.
+func checkExpectedConsentAt(dir, source, what string) error {
+	if installExpectConsent == "" {
+		return nil
+	}
+	manifestPath, err := findManifest(dir)
+	if err != nil {
+		return err
+	}
+	manifest, err := readManifest(manifestPath)
+	if err != nil {
+		return err
+	}
+	return checkExpectedConsentOf(judgeInstall(manifest, source).next, what)
+}
+
+// checkExpectedConsentOf is the comparison for a manifest that did not come
+// from a release: the refusal names what was read instead.
+func checkExpectedConsentOf(m PluginManifest, what string) error {
+	if installExpectConsent == "" || consentDigest(m) == installExpectConsent {
+		return nil
+	}
+	return fmt.Errorf("%s asks for something other than what --expect-consent names; nothing was installed", fmt.Sprintf(what, m.Name))
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 func emptyNotNil(s []string) []string {
