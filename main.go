@@ -79,9 +79,13 @@ func main() {
 		case "check-blocklist":
 			cmdCheckBlocklist()
 		case "update":
-			pluginID := ""
-			if len(os.Args) >= 4 {
-				pluginID = os.Args[3]
+			pluginID, yes, err := parseUpdateArgs(os.Args[3:])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\nUsage: branchkit-cli plugin update [plugin-id] [--yes]\n", err)
+				os.Exit(1)
+			}
+			if yes {
+				installAssumeYes = true
 			}
 			cmdUpdate(pluginID)
 		default:
@@ -301,7 +305,7 @@ func printUsage() {
 	fmt.Println("  plugin remove <plugin-id>          Remove a user-installed plugin")
 	fmt.Println("  plugin info <plugin-id>            Show plugin details")
 	fmt.Println("  plugin check-updates               Check for available updates (JSON)")
-	fmt.Println("  plugin update [plugin-id]          Update one or all plugins")
+	fmt.Println("  plugin update [plugin-id] [--yes]  Update one or all plugins")
 	fmt.Println("  app check-updates [--current V]    Check for a newer BranchKit release (JSON)")
 	fmt.Println("  app download [flags]               Download and verify a BranchKit release for this machine")
 	fmt.Println("  artifact download <plugin/name>    Download a model or other artifact a plugin declares")

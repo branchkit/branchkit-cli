@@ -6,6 +6,27 @@ import (
 	"strings"
 )
 
+// parseUpdateArgs reads what follows `plugin update`: at most one plugin id,
+// and --yes / -y to accept an update that expands what a plugin can do
+// without the interactive question. A flag is never taken for the id, and an
+// unknown one is refused rather than dropped: the consent refusal tells a
+// script to pass --yes, so this subcommand has to take it.
+func parseUpdateArgs(args []string) (pluginID string, yes bool, err error) {
+	for _, arg := range args {
+		switch {
+		case arg == "--yes" || arg == "-y":
+			yes = true
+		case strings.HasPrefix(arg, "-"):
+			return "", false, fmt.Errorf("unknown flag %q", arg)
+		case pluginID != "":
+			return "", false, fmt.Errorf("one plugin id at a time (got %q and %q)", pluginID, arg)
+		default:
+			pluginID = arg
+		}
+	}
+	return pluginID, yes, nil
+}
+
 // cmdUpdate updates a single plugin or all plugins with available updates.
 // If pluginID is empty, updates all user-installed plugins that have newer releases.
 func cmdUpdate(pluginID string) {

@@ -56,7 +56,7 @@ any command for its flags.
 | `plugin info <plugin-id>` | Show a plugin's manifest details |
 | `plugin remove <plugin-id>` | Remove a user-installed plugin (bundled plugins cannot be removed) |
 | `plugin check-updates` | Report available updates as JSON |
-| `plugin update [plugin-id]` | Update one plugin, or every plugin with a newer release |
+| `plugin update [plugin-id] [--yes]` | Update one plugin, or every plugin with a newer release. `--yes` accepts an update that expands what a plugin can do, without asking |
 | `plugin check-blocklist` | Check installed plugins against the registry blocklist |
 | `plugin package [dir]` | Build a release tarball and checksum (`--binary`, `--os`, `--arch`, `--name`, `--out`, `--exclude`) |
 

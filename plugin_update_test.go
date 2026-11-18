@@ -40,6 +40,37 @@ func TestFindCatalogEntryBySource(t *testing.T) {
 	}
 }
 
+// `plugin update --yes` used to look up a plugin named "--yes", and
+// `plugin update <id> --yes` dropped the flag, so the consent refusal's own
+// advice ("pass --yes") could not be followed on this subcommand.
+func TestUpdateArgsNeverReadAFlagAsThePluginID(t *testing.T) {
+	cases := []struct {
+		args    []string
+		id      string
+		yes     bool
+		wantErr bool
+	}{
+		{nil, "", false, false},
+		{[]string{"weather"}, "weather", false, false},
+		{[]string{"--yes"}, "", true, false},
+		{[]string{"-y"}, "", true, false},
+		{[]string{"weather", "--yes"}, "weather", true, false},
+		{[]string{"--yes", "weather"}, "weather", true, false},
+		{[]string{"--force"}, "", false, true},
+		{[]string{"weather", "clock"}, "", false, true},
+	}
+	for _, c := range cases {
+		id, yes, err := parseUpdateArgs(c.args)
+		if (err != nil) != c.wantErr {
+			t.Errorf("parseUpdateArgs(%v): err = %v, want an error: %v", c.args, err, c.wantErr)
+			continue
+		}
+		if id != c.id || yes != c.yes {
+			t.Errorf("parseUpdateArgs(%v) = (%q, %v), want (%q, %v)", c.args, id, yes, c.id, c.yes)
+		}
+	}
+}
+
 // An unreachable catalog must degrade to nil (counter-sig soft-absent), not
 // fail the update.
 func TestFindCatalogEntryBySourceUnreachable(t *testing.T) {
