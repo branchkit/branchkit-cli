@@ -189,6 +189,41 @@ func TestASpentAnonymousRateLimitRetriesWithTheToken(t *testing.T) {
 	}
 }
 
+// GitHub also answers a spent primary limit with 429, and
+// raw.githubusercontent.com throttles anonymous requests with a 429 that
+// carries no rate-limit headers. Both are retried with the token.
+func TestA429RetriesWithTheToken(t *testing.T) {
+	for _, url := range []string{
+		"https://api.github.com/repos/o/r/releases/latest",
+		"https://raw.githubusercontent.com/o/r/v1/plugin.json",
+	} {
+		setGitHubToken(t, "secret")
+		var log []seen
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			log = append(log, seen{r.URL.Path, r.Header.Get("Accept"), r.Header.Get("Authorization")})
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		req, _ := newGitHubRequest(url)
+		resp, err := githubDo(asGitHub(srv), req)
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("%s: status %d, want 200 after the authenticated retry", url, resp.StatusCode)
+		}
+		if len(log) != 2 || log[0].auth != "" || log[1].auth != "Bearer secret" {
+			t.Errorf("%s: requests = %+v, want one anonymous then one with the token", url, log)
+		}
+	}
+}
+
 // A refused token (expired, revoked) must leave the anonymous answer in
 // place, so the caller still shows its usual message.
 // The asset 404s anonymously and the visibility probe meets the spent
