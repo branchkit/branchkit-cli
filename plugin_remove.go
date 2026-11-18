@@ -41,8 +41,8 @@ func cmdRemove(pluginID string) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "BranchKit could not be asked to uninstall it, so its record of what '%s' was allowed is still there:\n"+
-		"a plugin installed later under this id starts with those permissions. Removing a plugin in\n"+
-		"Settings → Plugins clears that record too.\n", pluginID)
+		"a plugin installed later under this id starts with those permissions, and keeps them until it is\n"+
+		"uninstalled from Settings → Plugins, which clears the record.\n", pluginID)
 	notifyPlatform()
 }
 
