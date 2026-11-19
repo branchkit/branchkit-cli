@@ -366,6 +366,13 @@ func openPluginFile(pluginDir, rel string) (*os.File, error) {
 	if err != nil || !os.SameFile(info, at) {
 		return refuse("changed while it was being read")
 	}
+	// Counted again at the name inside the folder: a hard link made after
+	// the open (to a file reached through a link that was then swapped
+	// away) is a second name by now, and it cannot be taken back while
+	// that name is the one being looked at.
+	if !singleName(at) {
+		return refuse("has more than one name (a hard link is refused)")
+	}
 	return f, nil
 }
 
