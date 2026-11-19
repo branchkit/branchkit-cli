@@ -302,10 +302,11 @@ func applyArtifactPart(m declaredModel, part ArtifactPart, staging string) error
 		return verifySHA256(out, part.SHA256)
 
 	case "plugin_file":
-		src, err := confinedJoin(m.PluginDir, part.Path)
+		in, err := openPluginFile(m.PluginDir, part.Path)
 		if err != nil {
 			return err
 		}
+		defer in.Close()
 		out, err := confinedJoin(staging, part.Dest)
 		if err != nil {
 			return err
@@ -313,14 +314,59 @@ func applyArtifactPart(m declaredModel, part ArtifactPart, staging string) error
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 			return err
 		}
-		if !fileExists(src) {
-			return fmt.Errorf("plugin does not ship %q", part.Path)
-		}
-		return copyFile(src, out, 0o644)
+		return copyFrom(in, out, 0o644)
 
 	default:
 		return fmt.Errorf("unknown part kind %q", part.Kind)
 	}
+}
+
+// openPluginFile opens a file a plugin ships, for a `plugin_file` part.
+//
+// This tool runs outside the plugin's sandbox, as the person, and its output
+// lands in a folder the plugin may read; the plugin can write its own
+// folder. So a name in that folder is not enough: a link there (a symlink as
+// the file or as a folder on the way to it, a hard link) would have this
+// tool copy any file the person can read to where the plugin reads it. The
+// file is opened first and then judged by what was opened: a regular file
+// with one name, whose resolved location is inside the plugin's resolved
+// folder, and which is the file at that location.
+func openPluginFile(pluginDir, rel string) (*os.File, error) {
+	src, err := confinedJoin(pluginDir, rel)
+	if err != nil {
+		return nil, err
+	}
+	f, err := openNoFollow(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("plugin does not ship %q", rel)
+		}
+		return nil, fmt.Errorf("plugin file %q cannot be used (a link is refused): %w", rel, err)
+	}
+	refuse := func(why string) (*os.File, error) {
+		f.Close()
+		return nil, fmt.Errorf("plugin file %q %s", rel, why)
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return refuse("is not a regular file")
+	}
+	if !singleName(info) {
+		return refuse("has more than one name (a hard link is refused)")
+	}
+	root, err := filepath.EvalSymlinks(pluginDir)
+	if err != nil {
+		return refuse("is in a plugin folder that cannot be resolved")
+	}
+	real, err := filepath.EvalSymlinks(src)
+	if err != nil || !strings.HasPrefix(real, root+string(os.PathSeparator)) {
+		return refuse("is outside the plugin's folder (a link on the way to it is refused)")
+	}
+	at, err := os.Lstat(real)
+	if err != nil || !os.SameFile(info, at) {
+		return refuse("changed while it was being read")
+	}
+	return f, nil
 }
 
 // requireCommitSha refuses a branch or tag. Those can be repointed at different

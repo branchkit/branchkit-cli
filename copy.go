@@ -61,7 +61,12 @@ func copyFile(src, dest string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
+	return copyFrom(in, dest, mode)
+}
 
+// copyFrom is copyFile for a source already open: the bytes come from what
+// the caller opened and checked, not from a name looked up again.
+func copyFrom(in io.Reader, dest string, mode os.FileMode) error {
 	tmp := fmt.Sprintf("%s.copying-%d", dest, os.Getpid())
 	os.Remove(tmp)
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
