@@ -62,7 +62,7 @@ func cmdInstall(source string, build bool, force bool) {
 	} else if build {
 		err = installFromSource(source)
 	} else {
-		err = installFromGitHub(source, entry)
+		err = installFromGitHub(source, entry, "")
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -169,7 +169,9 @@ func installFromLocal(source string) error {
 // here by the repository being installed, so the registry counter-signature
 // is checked whatever form the argument took — a `github:owner/repo@tag`
 // from Settings' "Review & install", a `plugin update`, or a short name.
-func installFromGitHub(source string, catalog *catalogEntry) error {
+// updating is the id of the installed plugin being updated, or "" for an
+// install: see checkInstallTarget.
+func installFromGitHub(source string, catalog *catalogEntry, updating string) error {
 	parsed, err := parseGitHubSource(source)
 	if err != nil {
 		return err
@@ -182,12 +184,13 @@ func installFromGitHub(source string, catalog *catalogEntry) error {
 	// here through the consent prompt — a fixed path would let any local
 	// process swap the contents during that pause, and nothing re-verifies
 	// at copy time.
+	// MkdirTemp's own folder is kept: it is owner-only and was created by
+	// this call. Removing it and making the name again would let another
+	// account make it first on a shared temp directory.
 	tempDir, err := os.MkdirTemp("", fmt.Sprintf("branchkit-install-%s-", pluginName))
 	if err != nil {
 		return fmt.Errorf("failed to create staging directory: %w", err)
 	}
-	os.RemoveAll(tempDir)
-	os.MkdirAll(tempDir, 0o755)
 
 	tarballPath, tag, attestation, err := downloadRelease(parsed, tempDir)
 	if err != nil {
@@ -212,6 +215,13 @@ func installFromGitHub(source string, catalog *catalogEntry) error {
 
 	manifest, err := readManifest(manifestPath)
 	if err != nil {
+		os.RemoveAll(tempDir)
+		return err
+	}
+
+	// Which installed plugin this lands on is decided by the release's own
+	// manifest, so it is checked before anything is asked or replaced.
+	if err := checkInstallTarget(manifest.ID, updating, parsed.Owner+"/"+parsed.Repo); err != nil {
 		os.RemoveAll(tempDir)
 		return err
 	}
@@ -323,6 +333,41 @@ func installFromGitHub(source string, catalog *catalogEntry) error {
 	notifyPlatform()
 	os.RemoveAll(tempDir)
 	return nil
+}
+
+// checkInstallTarget refuses a release that would replace a different
+// plugin than the one it is for.
+//
+// A release is installed under the id its own plugin.json names, and an
+// update asks only about what it adds to the manifest installed under that
+// id. So without this, a release whose manifest names another installed
+// plugin's id, and requests no more than that plugin already holds, would
+// replace that plugin's files with no question and run with everything the
+// person granted it.
+//
+// Two rules. An update of plugin X installs only a release whose id is X.
+// And a release never lands on an installed plugin whose install record
+// names a different source: the person removes that plugin first, which is
+// their decision to make, not a release's.
+func checkInstallTarget(manifestID, updating, source string) error {
+	if updating != "" && manifestID != updating {
+		return fmt.Errorf("the release from %s is plugin '%s', not '%s' — an update never installs a different plugin",
+			source, manifestID, updating)
+	}
+	prior, recorded := readSourceMeta(manifestID)
+	if !recorded || strings.EqualFold(prior.Source, source) {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(userPluginsDir(), manifestID)); err != nil {
+		return nil // a record left behind by a plugin that is gone
+	}
+	from := prior.Source
+	if strings.HasPrefix(from, localSourcePrefix) {
+		from = "the folder " + strings.TrimPrefix(from, localSourcePrefix)
+	}
+	return fmt.Errorf("plugin '%s' is already installed from %s, and this release comes from %s — "+
+		"to replace it, remove it first: branchkit-cli plugin remove %s",
+		manifestID, from, source, manifestID)
 }
 
 // --- Build from source ---

@@ -321,3 +321,50 @@ func TestLocalInstallIsHeldToTheExpectedConsent(t *testing.T) {
 		t.Fatalf("no --expect-consent, yet: %v", err)
 	}
 }
+
+// A release lands under the id its own manifest names, and an update asks
+// only about what it adds to the plugin installed under that id. So a
+// release must never land on a plugin it is not for: not through an update
+// of another plugin, and not from another source.
+func TestInstallTargetRefusesAnotherPlugin(t *testing.T) {
+	isolateHome(t)
+	t.Setenv("BRANCHKIT_APP_SUPPORT", "")
+	t.Setenv("BRANCHKIT_DEV", "")
+
+	notes := filepath.Join(userPluginsDir(), "notes")
+	if err := os.MkdirAll(notes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notes, "plugin.json"), []byte(`{"id":"notes","name":"Notes","version":"1.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeSourceMeta("notes", notes, "alice/branchkit-plugin-notes", "v1.0.0", nil, false)
+
+	// An update of `clock` whose release says it is `notes`.
+	err := checkInstallTarget("notes", "clock", "mallory/branchkit-plugin-clock")
+	if err == nil || !strings.Contains(err.Error(), "never installs a different plugin") {
+		t.Errorf("an update of clock installed a release named notes: %v", err)
+	}
+	// A fresh install, from another repository, of a release named `notes`.
+	err = checkInstallTarget("notes", "", "mallory/branchkit-plugin-clock")
+	if err == nil || !strings.Contains(err.Error(), "already installed from alice/branchkit-plugin-notes") {
+		t.Errorf("a release from another source replaced notes: %v", err)
+	}
+	// The plugin's own source updates it, whatever the letter case, and a
+	// reinstall from that source is allowed too.
+	for _, updating := range []string{"notes", ""} {
+		if err := checkInstallTarget("notes", updating, "Alice/branchkit-plugin-notes"); err != nil {
+			t.Errorf("notes' own source was refused (updating=%q): %v", updating, err)
+		}
+	}
+	// An id nothing is installed under, and a record whose plugin is gone.
+	if err := checkInstallTarget("fresh", "", "bob/branchkit-plugin-fresh"); err != nil {
+		t.Errorf("a first install was refused: %v", err)
+	}
+	if err := os.RemoveAll(notes); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInstallTarget("notes", "", "mallory/branchkit-plugin-clock"); err != nil {
+		t.Errorf("a record left by a removed plugin blocked an install: %v", err)
+	}
+}
