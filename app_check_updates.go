@@ -23,27 +23,17 @@ type appUpdateCheck struct {
 	Newer  bool   `json:"newer"`
 	// NotesURL is the release's page on GitHub ("" with no Latest).
 	NotesURL string `json:"notes_url"`
-	// Apply says who installs an update here: "self" (this CLI's updater)
-	// or "package-manager" (apt or dnf owns the files).
+	// Apply says who installs an update here: "self" (`app install`),
+	// "package-manager" (the .deb or .rpm owns the files) or "manual" (a
+	// person, from the release page).
 	Apply string `json:"apply"`
 }
 
 const (
 	applySelf           = "self"
 	applyPackageManager = "package-manager"
+	applyManual         = "manual"
 )
-
-// appApplyMode is who installs an update on this machine. On Linux a .deb or
-// .rpm package owns the app's files, so its package manager updates them;
-// the AppImage's runtime sets $APPIMAGE (packaging/linux/AppRun reads it
-// too), and no package manager owns an AppImage. macOS and Windows update
-// themselves.
-func appApplyMode(goos string, getenv func(string) string) string {
-	if goos == "linux" && getenv("APPIMAGE") == "" {
-		return applyPackageManager
-	}
-	return applySelf
-}
 
 func parseAppCheckArgs(args []string, env appEnv) (string, error) {
 	current := ""
@@ -93,7 +83,7 @@ func runAppCheckUpdates(args []string, env appEnv) error {
 	if err != nil {
 		return err
 	}
-	out := appUpdateCheck{Current: current, Apply: appApplyMode(env.goos, env.getenv)}
+	out := appUpdateCheck{Current: current, Apply: findAppInstall(env).apply}
 	reached, unreached := 1, 0
 	latest, err := latestAppRelease(env, contract)
 	switch {

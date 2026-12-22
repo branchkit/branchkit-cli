@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,8 +38,17 @@ func runCheck(t *testing.T, goos string, env map[string]string, handle http.Hand
 		goos:   goos,
 		goarch: "arm64",
 		getenv: func(k string) string { return env[k] },
-		stdout: &stdout,
-		stderr: &stderr,
+		// Where each OS's install puts the CLI.
+		exe: func() (string, error) {
+			return map[string]string{
+				"darwin":  "/Applications/BranchKit.app/Contents/Resources/branchkit-cli",
+				"windows": `C:\BranchKit\branchkit-cli.exe`,
+				"linux":   "/usr/bin/branchkit-cli",
+			}[goos], nil
+		},
+		writable: func(string) bool { return true },
+		stdout:   &stdout,
+		stderr:   &stderr,
 	})
 	run := checkRun{stderr: stderr.String(), requests: log}
 	if err == nil {
@@ -175,6 +185,7 @@ func TestAppCheckUpdatesOffline(t *testing.T) {
 	srv.Close() // nothing listens any more
 	err := runAppCheckUpdates([]string{"--current", "0.1.0"}, appEnv{
 		client: client, goos: "darwin", getenv: func(string) string { return "" },
+		exe:    func() (string, error) { return "", errors.New("not needed") },
 		stdout: &stdout, stderr: &stderr,
 	})
 	if err != nil {
@@ -209,23 +220,20 @@ func TestAppCheckUpdatesIgnoresPrereleases(t *testing.T) {
 	}
 }
 
+// Each kind of install is told apart by TestFindAppInstall; this is that
+// the answer reaches the JSON.
 func TestAppCheckUpdatesApply(t *testing.T) {
-	for _, tc := range []struct {
-		goos string
-		env  map[string]string
-		want string
-	}{
-		{"darwin", nil, applySelf},
-		{"windows", nil, applySelf},
-		{"linux", nil, applyPackageManager},
-		{"linux", map[string]string{"APPIMAGE": "/home/t/BranchKit-0.1.0-x86_64.AppImage"}, applySelf},
+	for goos, want := range map[string]string{
+		"darwin":  applySelf,
+		"windows": applyManual,
+		"linux":   applyPackageManager,
 	} {
-		run, err := runCheck(t, tc.goos, tc.env, latestIs(`{"tag_name":"v0.2.0"}`), "--current", "0.1.0")
+		run, err := runCheck(t, goos, nil, latestIs(`{"tag_name":"v0.2.0"}`), "--current", "0.1.0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if run.out.Apply != tc.want {
-			t.Errorf("%s %v: apply %q, want %q", tc.goos, tc.env, run.out.Apply, tc.want)
+		if run.out.Apply != want {
+			t.Errorf("%s: apply %q, want %q", goos, run.out.Apply, want)
 		}
 	}
 }

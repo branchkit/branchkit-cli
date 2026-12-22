@@ -113,31 +113,46 @@ func runAppDownload(args []string, env appEnv) error {
 	if err != nil {
 		return err
 	}
-	contract, err := loadReleaseContract()
+	staged, err := downloadAppRelease(env, opts)
 	if err != nil {
 		return err
+	}
+	out, _ := json.MarshalIndent(staged, "", "  ")
+	fmt.Fprintln(env.stdout, string(out))
+	return nil
+}
+
+// downloadAppRelease fetches and verifies one release file and leaves it in
+// updates/<version>/. `app download` prints what it returns, and `app
+// install` puts the file in place. A file already staged is checked again
+// (the release, its attestation and the file's digest) but not downloaded
+// again.
+func downloadAppRelease(env appEnv, opts appDownloadOptions) (*appDownloadResult, error) {
+	contract, err := loadReleaseContract()
+	if err != nil {
+		return nil, err
 	}
 	artifact, err := contract.artifactFor(env.goos, env.goarch, opts.kind)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if opts.current == "" && !opts.allowDowngrade {
-		return fmt.Errorf("the installed version is unknown: pass --current (or set BRANCHKIT_APP_VERSION), or --allow-downgrade")
+		return nil, fmt.Errorf("the installed version is unknown: pass --current (or set BRANCHKIT_APP_VERSION), or --allow-downgrade")
 	}
 
 	release, err := fetchAppRelease(env, contract, opts.version)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	version := strings.TrimPrefix(release.TagName, contract.TagPrefix)
 	if release.TagName != contract.tag(version) || !appVersionPattern.MatchString(version) {
-		return fmt.Errorf("release tag %q is not %sX.Y.Z", release.TagName, contract.TagPrefix)
+		return nil, fmt.Errorf("release tag %q is not %sX.Y.Z", release.TagName, contract.TagPrefix)
 	}
 	if opts.version != "" && version != opts.version {
-		return fmt.Errorf("asked for %s, GitHub answered with %s", contract.tag(opts.version), release.TagName)
+		return nil, fmt.Errorf("asked for %s, GitHub answered with %s", contract.tag(opts.version), release.TagName)
 	}
 	if err := checkNewer(version, opts); err != nil {
-		return err
+		return nil, err
 	}
 	fileName, _ := artifact.fileName(version, env.goarch)
 
@@ -157,37 +172,37 @@ func runAppDownload(args []string, env appEnv) error {
 	//    none that verifies under the app's identity policy, ends it here.
 	sumsAsset, err := need(contract.Checksums, "checksums file")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := need(fileName, "file for this machine"); err != nil {
-		return err
+		return nil, err
 	}
 	fmt.Fprintf(env.stderr, "Verifying %s %s...\n", contract.Repository, release.TagName)
 	if env.anchors, err = withFreshGitHubRoot(env.anchors, env.freshGitHubRoot); err != nil {
-		return err
+		return nil, err
 	}
 	sums, err := appFetch(env, sumsAsset, maxSumsBytes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sumsDigest := sha256.Sum256(sums)
 	signer, bundleJSON, err := releaseAttestation(env, contract.Repository, sumsDigest[:], release.TagName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	listed, err := parseSums(sums)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	want, ok := listed[fileName]
 	if !ok {
-		return fmt.Errorf("%s does not list %s", contract.Checksums, fileName)
+		return nil, fmt.Errorf("%s does not list %s", contract.Checksums, fileName)
 	}
 
 	// 2. The file, into updates/<version>/, kept only if it matches.
 	dir, err := appUpdateDir(env.appSupport, version)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	path := filepath.Join(dir, fileName)
 	if have, err := fileSHA256(path); err == nil && have == want {
@@ -195,26 +210,24 @@ func runAppDownload(args []string, env appEnv) error {
 	} else {
 		fmt.Fprintf(env.stderr, "Downloading %s...\n", fileName)
 		if err := stageVerifiedAsset(env, assets[fileName], path, want); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// The two signed records the file was checked against, beside it.
 	for name, data := range map[string][]byte{contract.Checksums: sums, contract.Checksums + ".sigstore.json": bundleJSON} {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	out, _ := json.MarshalIndent(appDownloadResult{
+	return &appDownloadResult{
 		Version:  version,
 		Tag:      release.TagName,
 		Kind:     artifact.Kind,
 		Path:     path,
 		SHA256:   want,
 		Identity: signer,
-	}, "", "  ")
-	fmt.Fprintln(env.stdout, string(out))
-	return nil
+	}, nil
 }
 
 // fetchAppRelease reads one release of the contract's repository (the latest

@@ -85,8 +85,9 @@ The app never downloads its own updates; it runs these.
 
 | Command | What it does |
 |---|---|
-| `app check-updates` | Ask GitHub whether a BranchKit release newer than `--current` (or `BRANCHKIT_APP_VERSION`) is out. Downloads nothing. Prints JSON: `current`, `latest`, `newer`, `notes_url`, `apply` (`self`, or `package-manager` for a Linux .deb or .rpm install, updated by installing the release's new package) |
+| `app check-updates` | Ask GitHub whether a BranchKit release newer than `--current` (or `BRANCHKIT_APP_VERSION`) is out. Downloads nothing. Prints JSON: `current`, `latest`, `newer`, `notes_url`, `apply` (`self` where `app install` can update it, `package-manager` for a Linux .deb or .rpm install, updated by installing the release's new package, or `manual` where a person installs the new version) |
 | `app download` | Download the latest BranchKit release's file for this computer into the app's `updates/<version>/` folder (owner-only) and verify it. Prints JSON: `version`, `tag`, `kind`, `path`, `sha256`, `identity`. Installs nothing |
+| `app install` | Download and verify a newer release as `app download` does, put it in place of the BranchKit this CLI ships in (`BranchKit.app` or the AppImage), and restart it if it is running. Prints JSON: `state`, `from`, `to`, `path`, `error`, `at` |
 
 `app check-updates` reads only the latest release of `branchkit/releases`,
 always anonymously: the repository is public, and a token would tie the check
@@ -118,6 +119,20 @@ from its TUF repository (`tuf-repo.github.com`, the one `gh attestation`
 reads), checked by TUF from root metadata built into the CLI. If that read
 fails, the download stops, since TUF is where GitHub revokes a key; the next
 update check tries again.
+
+`app install` takes `--version` and `--current`. It prepares the new version
+in a hidden folder beside the installed one and exchanges the two in one step
+while BranchKit still runs, so an install the system refuses changes nothing.
+On macOS the new app must carry the installed app's designated requirement,
+which names the certificate that signed it (the permissions given to BranchKit
+are filed under the same requirement), a whole signature, the release's own
+version, and a macOS version this Mac has. If BranchKit is running, a second
+process stops it, starts the new version and waits up to two minutes for it
+to be ready; one that is not is exchanged back and the previous version
+started. `updates/last-install.json` holds how that ended: `installed`,
+`kept` (the previous version is in place, and `error` says why) or `failed`
+(`error` says where the previous version is). Which install this is comes
+from where the CLI itself is, never from `$APPIMAGE` alone.
 
 ### Authoring
 

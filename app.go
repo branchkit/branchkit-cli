@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 )
@@ -26,8 +27,13 @@ type appEnv struct {
 	goos            string
 	goarch          string
 	getenv          func(string) string
-	stdout          io.Writer
-	stderr          io.Writer
+	// exe is this program's own path, links resolved: where the app it
+	// ships in is installed is read from it (findAppInstall).
+	exe      func() (string, error)
+	writable func(path string) bool
+	host     func(kind, target string) (appHost, error)
+	stdout   io.Writer
+	stderr   io.Writer
 }
 
 // appStallTimeout is how long a download may go without a byte. A release
@@ -59,15 +65,30 @@ func liveAppEnv() (appEnv, error) {
 		goos:       runtime.GOOS,
 		goarch:     runtime.GOARCH,
 		getenv:     os.Getenv,
+		exe:        ownPath,
+		writable:   pathWritable,
+		host:       newAppHost,
 		stdout:     os.Stdout,
 		stderr:     os.Stderr,
 	}, nil
 }
 
-// appCommands maps each `app` subcommand to its runner.
+func ownPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
+// appCommands maps each `app` subcommand to its runner. finish-install is
+// the half of install that runs as its own process, not a command for a
+// person, so the usage text leaves it out.
 var appCommands = map[string]func(args []string, env appEnv) error{
-	"check-updates": runAppCheckUpdates,
-	"download":      runAppDownload,
+	"check-updates":  runAppCheckUpdates,
+	"download":       runAppDownload,
+	"install":        runAppInstall,
+	"finish-install": runAppFinishInstall,
 }
 
 func cmdApp(args []string) {
@@ -98,8 +119,9 @@ func printAppUsage() {
 	fmt.Println("  check-updates [--current vX.Y.Z]")
 	fmt.Println("        Ask GitHub whether a BranchKit release newer than the installed one is out.")
 	fmt.Println("        Downloads nothing. Prints JSON {current, latest, newer, notes_url, apply};")
-	fmt.Println("        apply is self, or package-manager for a Linux .deb/.rpm install (updated by")
-	fmt.Println("        installing the release's new package). Stderr ends `CHECKED reached=N")
+	fmt.Println("        apply is self (app install can update it), package-manager for a Linux")
+	fmt.Println("        .deb/.rpm install (updated by installing the release's new package), or")
+	fmt.Println("        manual (a person installs the new version). Stderr ends `CHECKED reached=N")
 	fmt.Println("        unreached=M`. A repository with no release yet is reached, with nothing newer.")
 	fmt.Println("        --current   the installed app's version (or BRANCHKIT_APP_VERSION)")
 	fmt.Println("  download [--version vX.Y.Z] [--current vX.Y.Z] [--kind KIND] [--allow-downgrade]")
@@ -114,4 +136,13 @@ func printAppUsage() {
 	fmt.Println("        --kind      which file: the one the updater uses by default (macOS zip,")
 	fmt.Println("                    Windows zip, Linux AppImage); also dmg, deb, rpm")
 	fmt.Println("        --allow-downgrade  fetch an older or equal release, or with no --current")
+	fmt.Println("  install [--version vX.Y.Z] [--current vX.Y.Z]")
+	fmt.Println("        Download and verify a newer release as `app download` does, put it in place")
+	fmt.Println("        of the BranchKit this branchkit-cli ships in (BranchKit.app, or the AppImage)")
+	fmt.Println("        and restart it if it is running. On macOS the update must be signed by the")
+	fmt.Println("        certificate that signed the installed app. A new version that does not start")
+	fmt.Println("        is taken out again and the previous one started. Prints JSON {state, from,")
+	fmt.Println("        to, path, error, at}: state is installed, or restarting when BranchKit was")
+	fmt.Println("        running. updates/last-install.json then holds how it ended: installed, kept")
+	fmt.Println("        (the previous version is back in place, and error says why) or failed.")
 }
