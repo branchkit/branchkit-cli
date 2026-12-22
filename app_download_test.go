@@ -7,9 +7,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -615,6 +617,38 @@ func TestAppDownloadStallFails(t *testing.T) {
 		if strings.Contains(filepath.Base(p), r.zip) {
 			t.Errorf("left behind %s", p)
 		}
+	}
+}
+
+// An asset GitHub refuses anonymously is asked for once more with the
+// person's token, at its API address, and a stop reaches that request too.
+func TestAppGetRetriesAnAssetWithTheToken(t *testing.T) {
+	setGitHubToken(t, "secret")
+	const api = "/repos/o/r/releases/assets/7"
+	stop := func() {}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if r.URL.Path != api {
+			t.Errorf("the token went to %s", r.URL.Path)
+		}
+		stop()
+		io.WriteString(w, "sums")
+	}))
+	defer srv.Close()
+	asset := ghAsset{Name: "SHA256SUMS", URL: "https://api.github.com" + api,
+		BrowserDownloadURL: "https://github.com/o/r/releases/download/v1/SHA256SUMS"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := appEnv{client: asGitHub(srv), ctx: ctx}
+	if data, err := appFetch(env, asset, 100); err != nil || string(data) != "sums" {
+		t.Errorf("fetched %q, %v", data, err)
+	}
+	stop = func() { cancel(); time.Sleep(50 * time.Millisecond) }
+	if _, err := appFetch(env, asset, 100); !errors.Is(err, context.Canceled) {
+		t.Errorf("stopped while it was retried: %v", err)
 	}
 }
 

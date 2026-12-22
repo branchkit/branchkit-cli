@@ -13,6 +13,7 @@ package main
 // vouch for it.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -403,7 +404,13 @@ const partSuffix = ".part"
 // appGet sends a request through githubDo and guards its body against a
 // connection that stops sending (stallGuard).
 func appGet(env appEnv, req *http.Request) (*http.Response, error) {
-	resp, err := githubDo(env.client, req.WithContext(env.context()))
+	// The request's own context says where its asset is in GitHub's API
+	// (newAssetRequest); env's says when to stop.
+	ctx := env.context()
+	if api := req.Context().Value(apiAssetURLKey{}); api != nil {
+		ctx = context.WithValue(ctx, apiAssetURLKey{}, api)
+	}
+	resp, err := githubDo(env.client, req.WithContext(ctx))
 	if err != nil {
 		// url.Error starts with the whole address, which says less to a
 		// person than the host's name. A redirect may have moved to another.

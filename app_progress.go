@@ -37,13 +37,20 @@ const (
 var errInstallStopped = errors.New("stopped before anything was installed")
 
 // stoppable gives env a context that ends when this process is asked to stop
-// (Ctrl-C, SIGTERM) or the program reading its output is gone (SIGPIPE).
-// Until done is called, none of the three ends the process by itself, so an
-// install past the exchange is never cut off half way.
+// (Ctrl-C, SIGTERM). Until done is called neither ends the process by itself,
+// so an install past the exchange is never cut off half way, and nor does
+// SIGPIPE. That one does not stop the install: on Linux Go passes it on for
+// any broken connection, a dropped one to GitHub included. A reader that is
+// gone is found by report, whose write fails.
 func (env appEnv) stoppable() (_ appEnv, done func()) {
-	ctx, done := signal.NotifyContext(env.context(), os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
+	ctx, cancel := signal.NotifyContext(env.context(), os.Interrupt, syscall.SIGTERM)
+	unread := make(chan os.Signal, 1)
+	signal.Notify(unread, syscall.SIGPIPE)
 	env.ctx = ctx
-	return env, done
+	return env, func() {
+		signal.Stop(unread)
+		cancel()
+	}
 }
 
 func (env appEnv) context() context.Context {

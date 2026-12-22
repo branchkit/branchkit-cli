@@ -421,6 +421,55 @@ func TestInstallFailuresLeaveTheInstalledApp(t *testing.T) {
 	})
 }
 
+// lostHost cannot start the second process, and loses the previous version.
+type lostHost struct{ *standInHost }
+
+func (h lostHost) detach(argv []string, _ *os.File, _ appProcess) error {
+	staged, _ := filepath.Glob(filepath.Join(filepath.Dir(h.file), stagingPrefix+"*", "*"))
+	for _, p := range staged {
+		os.RemoveAll(p)
+	}
+	return errors.New("no session")
+}
+
+// The one failure that leaves something changed is told apart from the rest:
+// it has a result, printed and recorded, and no plan says a restart is under
+// way.
+func TestAppInstallSaysWhenThePreviousVersionIsNotBack(t *testing.T) {
+	r := newAppRelease(t, nil)
+	var out bytes.Buffer
+	env, h := releaseInstall(t, r, &out)
+	// Asked first where the app is, then for a program to copy.
+	installed := env.exe
+	env.host = func(string, string) (appHost, error) {
+		installed = os.Executable
+		return lostHost{h}, nil
+	}
+	env.exe = func() (string, error) { return installed() }
+	if err := h.start(appProcess{}); err != nil {
+		t.Fatal(err)
+	}
+	err := runAppInstall([]string{"--current", "0.1.0", "--progress"}, env)
+	if !errors.Is(err, errNotPutBack) || !strings.Contains(err.Error(), "no session") {
+		t.Fatalf("error = %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var printed, recorded appInstallResult
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &printed); err != nil {
+		t.Fatal(err)
+	}
+	updates := filepath.Join(h.support, "updates")
+	if err := json.Unmarshal([]byte(fileText(t, filepath.Join(updates, appInstallRecord))), &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if printed != recorded || printed.State != installFailed || printed.Error != err.Error() {
+		t.Errorf("printed %+v, recorded %+v", printed, recorded)
+	}
+	if restartPending(updates) {
+		t.Error("the next install would wait for a restart nobody makes")
+	}
+}
+
 func TestExchangePaths(t *testing.T) {
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
@@ -1007,5 +1056,25 @@ func TestAppInstallStops(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A broken connection raises SIGPIPE as a reader that went away does, and is
+// no reason to stop. Only Linux can fail this: on macOS Go passes the signal
+// on for stdout and stderr alone.
+func TestAppInstallOutlivesABrokenConnection(t *testing.T) {
+	r := newAppRelease(t, nil)
+	out := &steps{act: func(p string) error {
+		if p == phaseDownloading || p == phasePreparing {
+			return syscall.Kill(os.Getpid(), syscall.SIGPIPE)
+		}
+		return nil
+	}}
+	env, h := releaseInstall(t, r, out)
+	if err := runAppInstall([]string{"--current", "0.1.0", "--progress"}, env); err != nil {
+		t.Fatal(err)
+	}
+	if fileText(t, h.file) != string(r.zipped) {
+		t.Error("the new version is not in place")
 	}
 }

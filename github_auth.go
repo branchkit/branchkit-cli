@@ -126,7 +126,8 @@ func newAssetRequest(a ghAsset) (*http.Request, error) {
 //     limit also answers the visibility probe, which then counts as private.
 //
 // A token GitHub refuses (401) is reported once, and the anonymous answer is
-// returned so callers keep their usual messages.
+// returned so callers keep their usual messages. Every request made here ends
+// when req's context does.
 func githubDo(client *http.Client, req *http.Request) (*http.Response, error) {
 	resp, err := client.Do(req)
 	if err != nil {
@@ -134,7 +135,7 @@ func githubDo(client *http.Client, req *http.Request) (*http.Response, error) {
 	}
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		if githubToken() == "" || repoVisibleAnonymously(client, req.URL) {
+		if githubToken() == "" || repoVisibleAnonymously(client, req) {
 			return resp, nil
 		}
 	case rateLimited(resp):
@@ -160,15 +161,15 @@ func githubDo(client *http.Client, req *http.Request) (*http.Response, error) {
 	for k, v := range req.Header {
 		anon.Header[k] = v
 	}
-	return client.Do(anon)
+	return client.Do(anon.WithContext(req.Context()))
 }
 
-// repoVisibleAnonymously reports whether the repository a GitHub URL names
+// repoVisibleAnonymously reports whether the repository that asked's URL names
 // answers an anonymous request: true means public, so a 404 under it is a
 // real absence, not privacy. URLs that name no repository count as visible,
 // which keeps the token away from them.
-func repoVisibleAnonymously(client *http.Client, u *url.URL) bool {
-	owner, repo, ok := repoOf(u)
+func repoVisibleAnonymously(client *http.Client, asked *http.Request) bool {
+	owner, repo, ok := repoOf(asked.URL)
 	if !ok {
 		return true
 	}
@@ -176,7 +177,7 @@ func repoVisibleAnonymously(client *http.Client, u *url.URL) bool {
 	if err != nil {
 		return true
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req.WithContext(asked.Context()))
 	if err != nil {
 		return true
 	}
@@ -238,5 +239,5 @@ func authenticatedRetry(req *http.Request) (*http.Request, bool) {
 		authed.Header.Set("Accept", accept)
 	}
 	authed.Header.Set("Authorization", "Bearer "+token)
-	return authed, true
+	return authed.WithContext(req.Context()), true
 }

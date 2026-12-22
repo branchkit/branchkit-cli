@@ -210,6 +210,15 @@ func runAppInstall(args []string, env appEnv) error {
 		os.Remove(filepath.Join(updates, appInstallRecord))
 		unlock()
 		if err := finisher(); err != nil {
+			if errors.Is(err, errNotPutBack) {
+				// Not as it was, so it is recorded and printed: an error
+				// with no result means that nothing changed.
+				result.State, result.Error = installFailed, err.Error()
+				if err := writeInstallRecord(updates, result); err != nil {
+					fmt.Fprintf(env.stderr, "WARN: could not record the install: %v\n", err)
+				}
+				printInstallResult(env, result)
+			}
 			return err
 		}
 	} else {
@@ -218,19 +227,27 @@ func runAppInstall(args []string, env appEnv) error {
 			fmt.Fprintf(env.stderr, "WARN: could not record the install: %v\n", err)
 		}
 	}
+	printInstallResult(env, result)
+	return nil
+}
+
+func printInstallResult(env appEnv, result appInstallResult) {
 	out, _ := json.MarshalIndent(result, "", "  ")
 	if env.progress != nil {
 		out, _ = json.Marshal(result) // one line, as every other
 	}
 	fmt.Fprintln(env.stdout, string(out))
-	return nil
 }
+
+// errNotPutBack: the new version is in place, could not be started, and could
+// not be exchanged for the previous one again.
+var errNotPutBack = errors.New("the previous version could not be put back")
 
 // swapInstalledApp prepares the new version and exchanges it with the
 // installed one. When BranchKit is running it also returns the step that
 // hands the restart to the second process; that step puts the previous
-// version back if it cannot. On any error the installed app is the one that
-// was there, and nothing is left beside it.
+// version back if it cannot. On any error but errNotPutBack the installed app
+// is the one that was there, and nothing is left beside it.
 func swapInstalledApp(env appEnv, host appHost, file appDownloadResult, from string) (result appInstallResult, finisher func() error, err error) {
 	target := host.target()
 	leftovers := installLeftovers(filepath.Join(env.appSupport, "updates"), target)
@@ -295,11 +312,12 @@ func swapInstalledApp(env appEnv, host appHost, file appDownloadResult, from str
 			return nil
 		}
 		err = fmt.Errorf("could not start the restart: %w", err)
+		// No second process runs, so its plan must not say one does.
+		os.RemoveAll(workDir)
 		if back := exchangePaths(target, next); back != nil {
-			return fmt.Errorf("%w; and the previous version could not be put back (%v): it is %s", err, back, next)
+			return fmt.Errorf("%w; and %w (%v): it is %s", err, errNotPutBack, back, next)
 		}
 		os.RemoveAll(staging)
-		os.RemoveAll(workDir)
 		return err
 	}, nil
 }
