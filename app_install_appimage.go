@@ -14,9 +14,21 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
-type appImage struct{ file string }
+// appID names BranchKit to the desktop: systemd units called app-<appID>…
+// are how the desktop's portal knows whose hotkeys it is asked for.
+const appID = "com.branchkit.BranchKit"
+
+// appUnit is the user service that the AppImage's --install writes
+// (packaging/linux/AppRun).
+const appUnit = "app-" + appID + ".service"
+
+type appImage struct {
+	file  string
+	check func(program string) error // checkRuns
+}
 
 func (a appImage) target() string { return a.file }
 
@@ -47,7 +59,7 @@ func (a appImage) prepare(file appDownloadResult, staging string) (string, error
 	if _, err := io.ReadFull(f, head); err != nil || !bytes.HasPrefix(head, []byte("\x7fELF")) || string(head[8:11]) != "AI\x02" {
 		return "", fmt.Errorf("the update is not an AppImage")
 	}
-	return next, nil
+	return next, a.check(next)
 }
 
 // running finds this person's BranchKit started from the file: a process
@@ -89,7 +101,12 @@ func appImageProcess(proc string, uid int, file string) (appProcess, bool, error
 			continue
 		}
 		cgroup, _ := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup"))
-		return appProcess{PID: pid, Unit: appServiceUnit(string(cgroup))}, true, nil
+		service := serviceOf(string(cgroup))
+		p := appProcess{PID: pid, InService: service != ""}
+		if service == appUnit {
+			p.Unit = service
+		}
+		return p, true, nil
 	}
 	return appProcess{}, false, nil
 }
@@ -115,19 +132,23 @@ func parentPID(path string) int {
 	return ppid
 }
 
-// appServiceUnit is the app-*.service a cgroup file names, "" when the app
-// was not started by systemd.
-func appServiceUnit(cgroup string) string {
-	line, _, _ := strings.Cut(cgroup, "\n")
-	leaf := line[strings.LastIndexByte(line, '/')+1:]
-	if strings.HasPrefix(leaf, "app-") && strings.HasSuffix(leaf, ".service") {
-		return leaf
+// serviceOf is the systemd service a /proc/<pid>/cgroup file puts its process
+// in, "" for none. A process is in the service of whatever started it: a
+// terminal's, for one, where the desktop starts programs as services (KDE).
+func serviceOf(cgroup string) string {
+	for _, line := range strings.Split(cgroup, "\n") {
+		if !strings.HasPrefix(line, "0::") && !strings.HasPrefix(line, "1:name=systemd:") {
+			continue
+		}
+		if leaf := line[strings.LastIndexByte(line, '/')+1:]; strings.HasSuffix(leaf, ".service") {
+			return leaf
+		}
 	}
 	return ""
 }
 
-// stop goes through systemd when it started the app: a service that is only
-// killed may be started again under the update.
+// stop goes through systemd only for BranchKit's own service: any other also
+// holds whatever started BranchKit.
 func (a appImage) stop(p appProcess) error {
 	if p.Unit != "" {
 		_, err := systemTool("systemctl", "--user", "stop", p.Unit)
@@ -137,29 +158,45 @@ func (a appImage) stop(p appProcess) error {
 }
 
 func (a appImage) start(p appProcess) error {
-	if p.Unit != "" {
+	switch {
+	case p.Unit != "":
 		// systemd counts every start and refuses the eleventh in ten
 		// minutes; a new version that kept crashing must not use up the
 		// previous one's.
 		_, _ = systemTool("systemctl", "--user", "reset-failed", p.Unit)
 		_, err := systemTool("systemctl", "--user", "start", p.Unit)
 		return err
+	case p.InService:
+		// The service it ran in may be gone with it, and is not ours. A new
+		// one, named the way a desktop names the programs it starts.
+		id := strconv.FormatInt(time.Now().UnixNano(), 36)
+		_, err := systemTool("systemd-run", asService("app-"+appID+"@update"+id+".service", nil, a.file)...)
+		return err
 	}
-	return startDetached([]string{a.file}, withoutAppImageVariables(os.Environ()), nil)
+	_, err := startDetached([]string{a.file}, withoutAppImageVariables(os.Environ()), nil)
+	return err
 }
 
 // detach runs the second process as a service of its own when BranchKit is
-// one: stopping a service ends every process in it, whatever its session.
+// in one: a service that ends takes every process in it, whatever its
+// session.
 func (a appImage) detach(argv []string, log *os.File, p appProcess) error {
-	if p.Unit == "" {
-		return startDetached(argv, os.Environ(), log)
+	if !p.InService {
+		_, err := startDetached(argv, os.Environ(), log)
+		return err
 	}
-	_, err := systemTool("systemd-run", append([]string{"--user", "--quiet", "--collect",
-		"--unit=branchkit-update-" + strconv.Itoa(os.Getpid()),
-		"--property=StandardOutput=append:" + log.Name(),
-		"--property=StandardError=append:" + log.Name(),
-		"--"}, argv...)...)
+	_, err := systemTool("systemd-run", asService("branchkit-update-"+strconv.Itoa(os.Getpid())+".service", log, argv...)...)
 	return err
+}
+
+// asService is systemd-run's arguments for argv as a user service that
+// leaves nothing behind when it ends.
+func asService(unit string, log *os.File, argv ...string) []string {
+	args := []string{"--user", "--quiet", "--collect", "--unit=" + unit}
+	if log != nil {
+		args = append(args, "--property=StandardOutput=append:"+log.Name(), "--property=StandardError=append:"+log.Name())
+	}
+	return append(append(args, "--"), argv...)
 }
 
 func (a appImage) refused(err error) error {

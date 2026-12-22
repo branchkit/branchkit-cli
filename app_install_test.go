@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -30,6 +29,9 @@ const standInVar = "BK_STAND_IN_APP"
 // Before any test runs: a copy of this program asked to be the app never
 // gets as far as the tests.
 func init() {
+	if len(os.Args) == 2 && os.Args[1] == "--check-operations" {
+		os.Exit(0)
+	}
 	if how := os.Getenv(standInVar); how != "" {
 		standInApp(how, os.Getenv("BK_STAND_IN_SUPPORT"))
 	}
@@ -95,15 +97,17 @@ func (h *standInHost) start(appProcess) error {
 		return err
 	}
 	h.starts = append(h.starts, string(how))
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), standInVar+"="+string(how), "BK_STAND_IN_SUPPORT="+h.support)
-	if err := cmd.Start(); err != nil {
+	pid, err := startDetached([]string{os.Args[0]}, append(os.Environ(), standInVar+"="+string(how), "BK_STAND_IN_SUPPORT="+h.support), nil)
+	if err != nil {
 		return err
 	}
-	h.pid = cmd.Process.Pid
-	gone := make(chan struct{})
-	go func() { cmd.Wait(); close(gone) }()
-	h.t.Cleanup(func() { cmd.Process.Kill(); <-gone })
+	h.pid = pid
+	h.t.Cleanup(func() {
+		for pidAlive(pid) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 	return nil
 }
 
@@ -114,7 +118,7 @@ func (h *standInHost) detach(argv []string, _ *os.File, _ appProcess) error {
 
 func (h *standInHost) refused(err error) error { return fmt.Errorf("refused: %w", err) }
 
-var testInstallTimes = installTimes{quit: 1500 * time.Millisecond, up: 5 * time.Second, poll: 20 * time.Millisecond}
+var testInstallTimes = installTimes{quit: 1500 * time.Millisecond, up: 5 * time.Second, gone: 2 * time.Second, poll: 20 * time.Millisecond}
 
 // swapped is an install at the point the second process takes over: BranchKit
 // runs as `before`, and `after` is in its place.
@@ -185,8 +189,17 @@ func TestFinishInstallPutsThePreviousVersionBack(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			h, plan := swapped(t, "good", how)
 			times := testInstallTimes
-			times.up = 1200 * time.Millisecond
+			if how == "silent" {
+				times.up = 1200 * time.Millisecond
+			} else {
+				// A crash is given up on long before the deadline.
+				times.up, times.gone = time.Minute, 700*time.Millisecond
+			}
+			began := time.Now()
 			res := finishInstall(h, plan, times, io.Discard)
+			if took := time.Since(began); took > 20*time.Second {
+				t.Errorf("gave up after %s", took)
+			}
 			if res.State != installKept || !strings.Contains(res.Error, says) || !strings.Contains(res.Error, "0.2.0 did not start") {
 				t.Fatalf("result = %+v, want kept, saying %q", res, says)
 			}
@@ -447,6 +460,28 @@ func TestFindAppInstall(t *testing.T) {
 	}
 }
 
+// $APPDIR as the runtime wrote it, through a temp folder that is a link.
+func TestFindAppInstallThroughALink(t *testing.T) {
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "tmp")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	got := findAppInstall(appEnv{goos: "linux",
+		getenv: func(k string) string {
+			return map[string]string{"APPIMAGE": "/home/t/BranchKit.AppImage", "APPDIR": link}[k]
+		},
+		exe:      func() (string, error) { return filepath.Join(real, "usr", "bin", "branchkit-cli"), nil },
+		writable: func(string) bool { return true },
+	})
+	if got.apply != applySelf || got.target != "/home/t/BranchKit.AppImage" {
+		t.Errorf("got %+v", got)
+	}
+}
+
 // An install that cannot happen here says so before asking GitHub anything.
 func TestAppInstallRefusesBeforeAnyRequest(t *testing.T) {
 	r := newAppRelease(t, nil)
@@ -640,11 +675,14 @@ func TestPIDOfProgram(t *testing.T) {
 		"  501   311 " + app + "-helper\n" +
 		"  501   312 /Applications/My Apps/BranchKit.app/Contents/Resources/branchkit-cli\n" +
 		"  501  4242 " + app + "\n"
-	if got := pidOfProgram(ps, 501, app); got != 4242 {
-		t.Errorf("pid = %d, want 4242", got)
+	if got, others := pidOfProgram(ps, 501, app); got != 4242 || !others {
+		t.Errorf("pid = %d, others %v, want 4242 and another account's", got, others)
 	}
-	if got := pidOfProgram(ps, 503, app); got != 0 {
-		t.Errorf("another account's app was taken for this one's: %d", got)
+	if got, others := pidOfProgram(ps, 503, app); got != 0 || !others {
+		t.Errorf("another account's app was taken for this one's: %d, %v", got, others)
+	}
+	if got, others := pidOfProgram(ps, 501, app+"-helper"); got != 311 || others {
+		t.Errorf("this account's alone: %d, %v", got, others)
 	}
 }
 
@@ -693,8 +731,14 @@ func TestAppImageProcess(t *testing.T) {
 	add(62, 60, "/tmp/.mount_Branch/usr/lib/branchkit/mic_source", image, service)
 
 	got, ok, err := appImageProcess(proc, os.Getuid(), image)
-	if err != nil || !ok || got != (appProcess{PID: 60, Unit: "app-com.branchkit.BranchKit.service"}) {
+	if err != nil || !ok || got != (appProcess{PID: 60, Unit: appUnit, InService: true}) {
 		t.Errorf("found %+v, %v, %v", got, ok, err)
+	}
+	// Started in a terminal that is a service: never that service's to stop.
+	const other = "/home/t/Downloads/BranchKit.AppImage"
+	add(70, 1, "/tmp/.mount_BranchX/usr/lib/branchkit/branchkit", other, "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-Alacritty@5f.service")
+	if got, ok, err := appImageProcess(proc, os.Getuid(), other); err != nil || !ok || got != (appProcess{PID: 70, InService: true}) {
+		t.Errorf("in a terminal: %+v, %v, %v", got, ok, err)
 	}
 	if _, ok, _ := appImageProcess(proc, os.Getuid(), "/home/t/Other/BranchKit.AppImage"); ok {
 		t.Error("found an app started from another file")
@@ -704,14 +748,17 @@ func TestAppImageProcess(t *testing.T) {
 	}
 }
 
-func TestAppServiceUnit(t *testing.T) {
+func TestServiceOf(t *testing.T) {
 	for cgroup, want := range map[string]string{
 		"0::/user.slice/app.slice/app-com.branchkit.BranchKit.service\n":        "app-com.branchkit.BranchKit.service",
 		"0::/user.slice/app.slice/app-gnome-com.branchkit.BranchKit-12.scope\n": "",
 		"0::/user.slice/session-8.scope\n":                                      "",
 		"":                                                                      "",
+		"0::/user.slice/user@1000.service/app.slice/app-Alacritty@5f.service\n":               "app-Alacritty@5f.service",
+		"12:pids:/user.slice/user@1000.service\n1:name=systemd:/user.slice/session-8.scope\n": "",
+		"12:pids:/user.slice\n1:name=systemd:/user.slice/app.slice/" + appUnit + "\n0::/\n":   appUnit,
 	} {
-		if got := appServiceUnit(cgroup); got != want {
+		if got := serviceOf(cgroup); got != want {
 			t.Errorf("%q = %q, want %q", cgroup, got, want)
 		}
 	}
@@ -723,6 +770,7 @@ func TestAppImagePrepare(t *testing.T) {
 	if err := os.WriteFile(installed, []byte("old"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	var broken error
 	prepare := func(body, digest string) (string, error) {
 		staging, file := t.TempDir(), filepath.Join(t.TempDir(), "BranchKit-0.2.0-x86_64.AppImage")
 		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
@@ -731,7 +779,7 @@ func TestAppImagePrepare(t *testing.T) {
 		if digest == "" {
 			digest = sha256HexBytes([]byte(body))
 		}
-		return appImage{file: installed}.prepare(appDownloadResult{Path: file, SHA256: digest}, staging)
+		return appImage{file: installed, check: func(string) error { return broken }}.prepare(appDownloadResult{Path: file, SHA256: digest}, staging)
 	}
 	good := "\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00 the rest"
 	next, err := prepare(good, "")
@@ -742,6 +790,11 @@ func TestAppImagePrepare(t *testing.T) {
 	if err != nil || fi.Mode().Perm() != 0o755 || filepath.Base(next) != "BranchKit-0.1.0.AppImage" {
 		t.Errorf("prepared %s, %v, %v: want the installed name and mode", next, fi, err)
 	}
+	broken = errors.New("it does not run")
+	if _, err := prepare(good, ""); err != broken {
+		t.Errorf("one that does not run: %v", err)
+	}
+	broken = nil
 	if _, err := prepare(good, strings.Repeat("0", 64)); err == nil || !strings.Contains(err.Error(), "changed after") {
 		t.Errorf("a file that changed: %v", err)
 	}
@@ -749,5 +802,27 @@ func TestAppImagePrepare(t *testing.T) {
 		if _, err := prepare(body, ""); err == nil || !strings.Contains(err.Error(), "not an AppImage") {
 			t.Errorf("%q: %v", body, err)
 		}
+	}
+}
+
+func TestCheckRuns(t *testing.T) {
+	dir := t.TempDir()
+	program := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	t.Setenv("APPIMAGE", "/home/t/Old.AppImage")
+	if err := checkRuns(program("good", `[ "$1" = --check-operations ] && [ -z "$APPIMAGE" ]`)); err != nil {
+		t.Errorf("one that answers: %v", err)
+	}
+	err := checkRuns(program("bad", "echo libfoo.so.1: not found >&2; exit 127"))
+	if err == nil || !strings.Contains(err.Error(), "does not run on this computer") || !strings.Contains(err.Error(), "libfoo.so.1") {
+		t.Errorf("one that fails: %v", err)
+	}
+	if err := checkRuns(filepath.Join(dir, "missing")); err == nil {
+		t.Error("one that is not there passed")
 	}
 }

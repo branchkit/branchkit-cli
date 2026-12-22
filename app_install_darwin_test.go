@@ -18,6 +18,7 @@ type testBundle struct {
 	requirement    string // "" leaves the bundle unsigned
 	name           string
 	damage         bool // change a sealed file after signing
+	runs           bool // its program answers the self-check
 }
 
 func sh(t *testing.T, name string, args ...string) {
@@ -39,7 +40,13 @@ func (b testBundle) make(t *testing.T, dir string) string {
 			t.Fatal(err)
 		}
 	}
-	sh(t, "/bin/cp", "/usr/bin/true", filepath.Join(bundle, "Contents", "MacOS", macExecutable))
+	// macOS kills a copy of its own programs signed by anybody else; this
+	// test's program runs, and answers (app_install_test.go).
+	program := "/usr/bin/true"
+	if b.runs {
+		program = os.Args[0]
+	}
+	sh(t, "/bin/cp", program, filepath.Join(bundle, "Contents", "MacOS", macExecutable))
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.example.update-test</string>
 <key>CFBundleExecutable</key><string>%s</string>
@@ -74,13 +81,14 @@ func TestMacAppPrepare(t *testing.T) {
 		update    testBundle
 		says      string // "" = accepted
 	}{
-		"the next version": {installed: with(func(b *testBundle) { b.version = "0.1.0" }), update: good},
+		"the next version": {installed: with(func(b *testBundle) { b.version = "0.1.0" }), update: with(func(b *testBundle) { b.runs = true })},
 		"another signer": {installed: good, says: "not signed by the certificate",
 			update: with(func(b *testBundle) { b.requirement = `identifier "com.example.update-test" and anchor apple` })},
 		"unsigned":               {installed: good, update: with(func(b *testBundle) { b.requirement = "" }), says: "not signed"},
 		"changed after signing":  {installed: good, update: with(func(b *testBundle) { b.damage = true }), says: "signature is not valid"},
 		"another version inside": {installed: good, update: with(func(b *testBundle) { b.version = "0.1.9" }), says: "says it is version 0.1.9"},
 		"a later macOS":          {installed: good, update: with(func(b *testBundle) { b.needs = "99.0" }), says: "needs macOS 99.0"},
+		"one that does not run":  {installed: good, update: good, says: "does not run on this computer"},
 		"another app":            {installed: good, update: with(func(b *testBundle) { b.name = "Other.app" }), says: "does not hold BranchKit.app"},
 		"an unsigned install":    {installed: with(func(b *testBundle) { b.requirement = "" }), update: good, says: "cannot be updated in place"},
 	} {
@@ -98,7 +106,7 @@ func TestMacAppPrepare(t *testing.T) {
 			zip := filepath.Join(root, "update.zip")
 			sh(t, "/usr/bin/ditto", "-c", "-k", "--keepParent", tc.update.make(t, dirs["update"]), zip)
 
-			next, err := macApp{bundle: installed}.prepare(appDownloadResult{Path: zip, Version: "0.2.0"}, dirs["staging"])
+			next, err := macApp{bundle: installed, check: checkRuns}.prepare(appDownloadResult{Path: zip, Version: "0.2.0"}, dirs["staging"])
 			if tc.says != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.says) {
 					t.Fatalf("error = %v, want %q", err, tc.says)
@@ -125,7 +133,7 @@ func TestMacProcessList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := pidOfProgram(out, os.Getuid(), exe); got != os.Getpid() {
-		t.Errorf("pid = %d, want this process, %d", got, os.Getpid())
+	if got, others := pidOfProgram(out, os.Getuid(), exe); got != os.Getpid() || others {
+		t.Errorf("pid = %d (others %v), want this process, %d", got, others, os.Getpid())
 	}
 }

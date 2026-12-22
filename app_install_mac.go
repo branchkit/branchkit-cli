@@ -20,7 +20,10 @@ const (
 	macExecutable = "BranchKit"
 )
 
-type macApp struct{ bundle string }
+type macApp struct {
+	bundle string
+	check  func(program string) error // checkRuns
+}
 
 func (m macApp) target() string { return m.bundle }
 
@@ -32,6 +35,13 @@ func (m macApp) target() string { return m.bundle }
 // signed by anybody else is refused here even if it reached the releases
 // page. It must also be the version it was published as, and run on this Mac.
 func (m macApp) prepare(file appDownloadResult, staging string) (string, error) {
+	_, others, err := m.processes()
+	if err != nil {
+		return "", err
+	}
+	if others {
+		return "", errors.New("another account on this Mac is running BranchKit from here, and replacing it would break that one: quit it there first")
+	}
 	want, err := designatedRequirement(m.bundle)
 	if err != nil {
 		return "", fmt.Errorf("the installed BranchKit cannot be updated in place: %w", err)
@@ -77,35 +87,48 @@ func (m macApp) prepare(file appDownloadResult, staging string) (string, error) 
 	if has = strings.TrimSpace(has); !systemAtLeast(has, needs) {
 		return "", fmt.Errorf("BranchKit %s needs macOS %s or later, and this Mac has %s", version, needs, has)
 	}
-	return next, nil
+	return next, m.check(m.program(next))
+}
+
+func (m macApp) program(bundle string) string {
+	return filepath.Join(bundle, "Contents", "MacOS", macExecutable)
 }
 
 // running finds this person's process whose program is the bundle's own. The
 // previous version keeps the path it was started from after the exchange, so
 // both versions are found the same way.
 func (m macApp) running() (appProcess, bool, error) {
+	pid, _, err := m.processes()
+	return appProcess{PID: pid}, pid != 0, err
+}
+
+// processes finds this person's BranchKit (0 for none) and whether another
+// account runs one from the same bundle.
+func (m macApp) processes() (pid int, others bool, err error) {
 	out, err := systemTool("/bin/ps", "-axo", "uid=,pid=,comm=")
 	if err != nil {
-		return appProcess{}, false, err
+		return 0, false, err
 	}
-	pid := pidOfProgram(out, os.Getuid(), filepath.Join(m.bundle, "Contents", "MacOS", macExecutable))
-	return appProcess{PID: pid}, pid != 0, nil
+	pid, others = pidOfProgram(out, os.Getuid(), m.program(m.bundle))
+	return pid, others, nil
 }
 
 // pidOfProgram reads `ps -axo uid=,pid=,comm=` output: the pid of uid's
-// process whose program is path, 0 for none.
-func pidOfProgram(ps string, uid int, path string) int {
+// process whose program is path, 0 for none, and whether anybody else has one.
+func pidOfProgram(ps string, uid int, path string) (pid int, others bool) {
 	for _, line := range strings.Split(ps, "\n") {
 		owner, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
-		pid, program, ok := strings.Cut(strings.TrimSpace(rest), " ")
-		if !ok || owner != strconv.Itoa(uid) || strings.TrimSpace(program) != path {
+		id, program, ok := strings.Cut(strings.TrimSpace(rest), " ")
+		if !ok || strings.TrimSpace(program) != path {
 			continue
 		}
-		if n, err := strconv.Atoi(pid); err == nil {
-			return n
+		if owner != strconv.Itoa(uid) {
+			others = true
+		} else if n, err := strconv.Atoi(id); err == nil {
+			pid = n
 		}
 	}
-	return 0
+	return pid, others
 }
 
 func (m macApp) stop(p appProcess) error { return signalApp(p.PID) }
@@ -118,7 +141,8 @@ func (m macApp) start(appProcess) error {
 }
 
 func (m macApp) detach(argv []string, log *os.File, _ appProcess) error {
-	return startDetached(argv, os.Environ(), log)
+	_, err := startDetached(argv, os.Environ(), log)
+	return err
 }
 
 func (m macApp) refused(err error) error {

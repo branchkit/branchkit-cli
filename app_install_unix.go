@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -20,9 +21,9 @@ import (
 func newAppHost(kind, target string) (appHost, error) {
 	switch kind {
 	case "zip":
-		return macApp{bundle: target}, nil
+		return macApp{bundle: target, check: checkRuns}, nil
 	case "appimage":
-		return appImage{file: target}, nil
+		return appImage{file: target, check: checkRuns}, nil
 	}
 	return nil, fmt.Errorf("BranchKit cannot install a %q file", kind)
 }
@@ -62,9 +63,34 @@ func signalApp(pid int) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
 }
 
+// checkRuns runs a new version once with --check-operations, which every
+// BranchKit answers and exits on before it starts anything. Whatever would
+// keep it from starting at all here (a library this system lacks, a file the
+// system will not run) is found while the installed version still runs, and
+// before anything has to be put back.
+func checkRuns(program string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, program, "--check-operations")
+	cmd.Env = withoutAppImageVariables(os.Environ())
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return errors.New("the new version does not run on this computer: it did not answer within a minute")
+	}
+	if err != nil {
+		said := strings.TrimSpace(string(out))
+		if len(said) > 500 {
+			said = said[len(said)-500:]
+		}
+		return fmt.Errorf("the new version does not run on this computer: %w: %s", err, said)
+	}
+	return nil
+}
+
 // startDetached starts argv in a session of its own, so that it outlives
-// this process and whatever started it.
-func startDetached(argv []string, env []string, log *os.File) error {
+// this process and whatever started it, and returns its pid.
+func startDetached(argv []string, env []string, log *os.File) (int, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = env
@@ -73,9 +99,12 @@ func startDetached(argv []string, env []string, log *os.File) error {
 		cmd.Stdout, cmd.Stderr = log, log
 	}
 	if err := cmd.Start(); err != nil {
-		return err
+		return 0, err
 	}
-	return cmd.Process.Release()
+	// Waited for, so that a new version this process has to stop again is
+	// gone once it exits: until then its pid still answers.
+	go func() { _ = cmd.Wait() }()
+	return cmd.Process.Pid, nil
 }
 
 // systemTool runs a system program and returns its standard output, or an error

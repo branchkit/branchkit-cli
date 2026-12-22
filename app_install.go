@@ -72,9 +72,13 @@ type appInstallResult struct {
 // appProcess is the running BranchKit an install restarts.
 type appProcess struct {
 	PID int `json:"pid"`
-	// Unit is the systemd user service it runs as, "" for none (macOS, or
-	// an AppImage started directly).
+	// Unit is BranchKit's own systemd user service when it runs as that, ""
+	// otherwise. No other service is ever stopped: BranchKit started in a
+	// terminal runs in the terminal's.
 	Unit string `json:"unit,omitempty"`
+	// InService: it runs in some systemd service, its own or not. What it
+	// leaves behind there ends with that service.
+	InService bool `json:"in_service,omitempty"`
 }
 
 // appHost is one kind of installed app: how its new version is prepared, and
@@ -84,7 +88,8 @@ type appHost interface {
 	target() string
 	// prepare turns a verified release file into a complete copy of the new
 	// version inside staging, and returns its path. It refuses a copy that
-	// should not replace the installed one.
+	// should not replace the installed one, or that does not run here
+	// (checkRuns).
 	prepare(file appDownloadResult, staging string) (string, error)
 	// running finds this person's BranchKit started from target, if any.
 	running() (appProcess, bool, error)
@@ -117,11 +122,14 @@ type installTimes struct {
 	quit time.Duration
 	// up: how long the new version may take to say it is running. A first
 	// start after an update is scanned by the OS before it runs.
-	up   time.Duration
+	up time.Duration
+	// gone: how long nothing at all may be running before the new version
+	// is given up on. Shorter than up, since the person is without BranchKit.
+	gone time.Duration
 	poll time.Duration
 }
 
-var liveInstallTimes = installTimes{quit: 30 * time.Second, up: 120 * time.Second, poll: 250 * time.Millisecond}
+var liveInstallTimes = installTimes{quit: 30 * time.Second, up: 120 * time.Second, gone: 30 * time.Second, poll: 250 * time.Millisecond}
 
 func runAppInstall(args []string, env appEnv) error {
 	opts, err := parseAppDownloadArgs(args, env)
@@ -323,7 +331,9 @@ func runAppFinishInstall(args []string, env appEnv) error {
 	// Staging holds whichever version is not in use, unless putting the
 	// previous one back failed: then it is the only copy of it.
 	if result.State != installFailed {
-		os.RemoveAll(plan.Staging)
+		if err := os.RemoveAll(plan.Staging); err != nil {
+			fmt.Fprintf(env.stderr, "could not remove %s (%v); the next install does\n", plan.Staging, err)
+		}
 	}
 	if result.State == installDone {
 		removeStagedReleases(updates)
@@ -368,9 +378,6 @@ func finishInstall(host appHost, plan installPlan, times installTimes, log io.Wr
 
 	// It may be running without having come up.
 	if p, ok, err := host.running(); err == nil && ok {
-		if p.Unit == "" {
-			p.Unit = plan.App.Unit
-		}
 		if err := stopApp(host, p, times); err != nil {
 			say("the new version did not quit: %v", err)
 		}
@@ -411,22 +418,24 @@ func startApp(host appHost, plan installPlan, times installTimes) error {
 	if err != nil {
 		return err
 	}
-	seen := false
+	seen, last := false, time.Now()
 	for {
 		p, ok, err := host.running()
 		up := err == nil && ok && p.PID != plan.App.PID
 		if up && publishedPID(plan.AppSupport) == p.PID {
 			return nil
 		}
-		seen = seen || up
-		if time.Now().After(deadline) {
-			switch {
-			case up:
-				return fmt.Errorf("it was running but not ready after %s", times.up)
-			case seen:
+		if up {
+			seen, last = true, time.Now()
+		}
+		switch {
+		case up && time.Now().After(deadline):
+			return fmt.Errorf("it was running but not ready after %s", times.up)
+		case time.Since(last) > times.gone || time.Now().After(deadline):
+			if seen {
 				return errors.New("it started and then quit")
 			}
-			return fmt.Errorf("nothing was running after %s", times.up)
+			return errors.New("nothing was running")
 		}
 		time.Sleep(times.poll)
 	}
@@ -620,6 +629,10 @@ func findMacInstall(env appEnv, exe string, manual func(string, ...any) appInsta
 // anything else (an unpacked AppImage, a source build) nobody updates.
 func findLinuxInstall(env appEnv, exe string, manual func(string, ...any) appInstall) appInstall {
 	image, mount := env.getenv("APPIMAGE"), env.getenv("APPDIR")
+	// exe has its links resolved, and a temp folder can be one.
+	if real, err := filepath.EvalSymlinks(mount); err == nil && mount != "" {
+		mount = real
+	}
 	if image != "" && mount != "" && exe == filepath.Join(mount, "usr", "bin", "branchkit-cli") {
 		if !env.writable(filepath.Dir(image)) || !env.writable(image) {
 			return manual("this account cannot change %s", image)

@@ -126,10 +126,12 @@ while BranchKit still runs, so an install the system refuses changes nothing.
 On macOS the new app must carry the installed app's designated requirement,
 which names the certificate that signed it (the permissions given to BranchKit
 are filed under the same requirement), a whole signature, the release's own
-version, and a macOS version this Mac has. If BranchKit is running, a second
+version, and a macOS version this Mac has. On both, the new version must
+first run here: it is started once with `--check-operations`, which it answers
+and exits on, before anything is exchanged. If BranchKit is running, a second
 process stops it, starts the new version and waits up to two minutes for it
-to be ready; one that is not is exchanged back and the previous version
-started. `updates/last-install.json` holds how that ended: `installed`,
+to be ready (30 seconds if nothing is running at all); one that is not is
+exchanged back and the previous version started. `updates/last-install.json` holds how that ended: `installed`,
 `kept` (the previous version is in place, and `error` says why) or `failed`
 (`error` says where the previous version is). Which install this is comes
 from where the CLI itself is, never from `$APPIMAGE` alone.
