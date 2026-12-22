@@ -105,7 +105,7 @@ func (m macApp) running() (appProcess, bool, error) {
 // processes finds this person's BranchKit (0 for none) and whether another
 // account runs one from the same bundle.
 func (m macApp) processes() (pid int, others bool, err error) {
-	out, err := systemTool("/bin/ps", "-axo", "uid=,pid=,comm=")
+	out, err := systemTool("/bin/ps", "-axo", "uid=,pid=,ppid=,comm=")
 	if err != nil {
 		return 0, false, err
 	}
@@ -113,22 +113,33 @@ func (m macApp) processes() (pid int, others bool, err error) {
 	return pid, others, nil
 }
 
-// pidOfProgram reads `ps -axo uid=,pid=,comm=` output: the pid of uid's
-// process whose program is path, 0 for none, and whether anybody else has one.
+// pidOfProgram reads `ps -axo uid=,pid=,ppid=,comm=` output: the pid of
+// uid's topmost process whose program is path, 0 for none, and whether
+// anybody else has one.
 func pidOfProgram(ps string, uid int, path string) (pid int, others bool) {
+	parents := map[int]int{}
 	for _, line := range strings.Split(ps, "\n") {
-		owner, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
-		id, program, ok := strings.Cut(strings.TrimSpace(rest), " ")
-		if !ok || strings.TrimSpace(program) != path {
+		var ids [3]int
+		rest, ok := strings.TrimSpace(line), true
+		for i := range ids {
+			var word string
+			var err error
+			word, rest, _ = strings.Cut(rest, " ")
+			rest = strings.TrimSpace(rest)
+			ids[i], err = strconv.Atoi(word)
+			ok = ok && err == nil
+		}
+		// What is left is the program, which may hold spaces.
+		if !ok || rest != path {
 			continue
 		}
-		if owner != strconv.Itoa(uid) {
+		if ids[0] == uid {
+			parents[ids[1]] = ids[2]
+		} else {
 			others = true
-		} else if n, err := strconv.Atoi(id); err == nil {
-			pid = n
 		}
 	}
-	return pid, others
+	return topmost(parents), others
 }
 
 func (m macApp) stop(p appProcess) error { return signalApp(p.PID) }

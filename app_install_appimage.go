@@ -11,10 +11,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // appID names BranchKit to the desktop: systemd units called app-<appID>…
@@ -64,8 +67,7 @@ func (a appImage) prepare(file appDownloadResult, staging string) (string, error
 
 // running finds this person's BranchKit started from the file: a process
 // whose program is the app and whose $APPIMAGE, set by the AppImage's
-// runtime, is this file. The app runs its own program again to confine
-// plugins, so of the matches it is the one no other match started.
+// runtime, is this file.
 func (a appImage) running() (appProcess, bool, error) {
 	return appImageProcess("/proc", os.Getuid(), a.file)
 }
@@ -96,19 +98,17 @@ func appImageProcess(proc string, uid int, file string) (appProcess, bool, error
 		}
 		parents[pid] = parentPID(filepath.Join(dir, "stat"))
 	}
-	for pid, parent := range parents {
-		if _, nested := parents[parent]; nested {
-			continue
-		}
-		cgroup, _ := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup"))
-		service := serviceOf(string(cgroup))
-		p := appProcess{PID: pid, InService: service != ""}
-		if service == appUnit {
-			p.Unit = service
-		}
-		return p, true, nil
+	pid := topmost(parents)
+	if pid == 0 {
+		return appProcess{}, false, nil
 	}
-	return appProcess{}, false, nil
+	cgroup, _ := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup"))
+	service := serviceOf(string(cgroup))
+	p := appProcess{PID: pid, InService: service != ""}
+	if service == appUnit {
+		p.Unit = service
+	}
+	return p, true, nil
 }
 
 func hasVariable(environ []byte, name, value string) bool {
@@ -157,7 +157,10 @@ func (a appImage) stop(p appProcess) error {
 	return signalApp(p.PID)
 }
 
+// start runs in the second process, which has the environment the app was
+// started with (detach); a service of BranchKit's own has its own.
 func (a appImage) start(p appProcess) error {
+	env := freshEnvironment(os.Environ())
 	switch {
 	case p.Unit != "":
 		// systemd counts every start and refuses the eleventh in ten
@@ -170,33 +173,66 @@ func (a appImage) start(p appProcess) error {
 		// The service it ran in may be gone with it, and is not ours. A new
 		// one, named the way a desktop names the programs it starts.
 		id := strconv.FormatInt(time.Now().UnixNano(), 36)
-		_, err := systemTool("systemd-run", asService("app-"+appID+"@update"+id+".service", nil, a.file)...)
-		return err
+		return runAsService("app-"+appID+"@update"+id+".service", env, nil, a.file)
 	}
-	_, err := startDetached([]string{a.file}, withoutAppImageVariables(os.Environ()), nil)
+	_, err := startDetached([]string{a.file}, env, nil)
 	return err
 }
 
 // detach runs the second process as a service of its own when BranchKit is
 // in one: a service that ends takes every process in it, whatever its
-// session.
+// session. Unless BranchKit is its own service, the second process gets the
+// environment BranchKit was started with, to start the new version with: it
+// decides where BranchKit keeps its data (XDG_DATA_HOME) and can be what
+// lets the AppImage run at all (APPIMAGE_EXTRACT_AND_RUN).
 func (a appImage) detach(argv []string, log *os.File, p appProcess) error {
+	env := os.Environ()
+	if data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(p.PID), "environ")); err == nil && len(data) > 0 {
+		env = strings.Split(strings.Trim(string(data), "\x00"), "\x00")
+	}
 	if !p.InService {
-		_, err := startDetached(argv, os.Environ(), log)
+		_, err := startDetached(argv, env, log)
 		return err
 	}
-	_, err := systemTool("systemd-run", asService("branchkit-update-"+strconv.Itoa(os.Getpid())+".service", log, argv...)...)
-	return err
+	if p.Unit != "" {
+		env = nil
+	}
+	return runAsService("branchkit-update-"+strconv.Itoa(os.Getpid())+".service", env, log, argv...)
 }
 
-// asService is systemd-run's arguments for argv as a user service that
-// leaves nothing behind when it ends.
-func asService(unit string, log *os.File, argv ...string) []string {
+// runAsService runs argv as a user service that leaves nothing behind when
+// it ends, with env added to what the user's services have.
+func runAsService(unit string, env []string, log *os.File, argv ...string) error {
+	env = serviceEnvironment(env)
 	args := []string{"--user", "--quiet", "--collect", "--unit=" + unit}
 	if log != nil {
 		args = append(args, "--property=StandardOutput=append:"+log.Name(), "--property=StandardError=append:"+log.Name())
 	}
-	return append(append(args, "--"), argv...)
+	for _, kv := range env {
+		// The name alone: systemd-run takes the value from its own
+		// environment, and other accounts can read its arguments.
+		name, _, _ := strings.Cut(kv, "=")
+		args = append(args, "--setenv="+name)
+	}
+	_, err := systemToolWith(env, "systemd-run", append(append(args, "--"), argv...)...)
+	return err
+}
+
+var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// serviceEnvironment is the part of env systemd takes. It refuses the whole
+// command over one it does not: an exported shell function's name, or a
+// value with a terminal's escape codes in it.
+func serviceEnvironment(env []string) []string {
+	var kept []string
+	for _, kv := range freshEnvironment(env) {
+		name, value, ok := strings.Cut(kv, "=")
+		control := strings.ContainsFunc(value, func(r rune) bool { return unicode.IsControl(r) && r != '\t' && r != '\n' })
+		if ok && variableName.MatchString(name) && utf8.ValidString(value) && !control {
+			kept = append(kept, kv)
+		}
+	}
+	return kept
 }
 
 func (a appImage) refused(err error) error {
@@ -204,18 +240,4 @@ func (a appImage) refused(err error) error {
 		return fmt.Errorf("this account cannot replace %s: %w", a.file, err)
 	}
 	return fmt.Errorf("put the new version in place: %w", err)
-}
-
-// withoutAppImageVariables drops what the running AppImage's runtime set, so
-// the new one starts as if a person had.
-func withoutAppImageVariables(env []string) []string {
-	var kept []string
-	for _, kv := range env {
-		switch name, _, _ := strings.Cut(kv, "="); name {
-		case "APPIMAGE", "APPDIR", "ARGV0", "OWD":
-		default:
-			kept = append(kept, kv)
-		}
-	}
-	return kept
 }

@@ -72,7 +72,7 @@ func checkRuns(program string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, "--check-operations")
-	cmd.Env = withoutAppImageVariables(os.Environ())
+	cmd.Env = freshEnvironment(os.Environ())
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -110,7 +110,13 @@ func startDetached(argv []string, env []string, log *os.File) (int, error) {
 // systemTool runs a system program and returns its standard output, or an error
 // that carries what it said.
 func systemTool(name string, args ...string) (string, error) {
+	return systemToolWith(nil, name, args...)
+}
+
+// systemToolWith is systemTool with env added to this process's environment.
+func systemToolWith(env []string, name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -124,4 +130,34 @@ func systemTool(name string, args ...string) (string, error) {
 		return "", fmt.Errorf("%s: %s", name, said)
 	}
 	return stdout.String(), nil
+}
+
+// topmost picks the app from the processes running its program, each pid
+// with its parent's: the one no other started. BranchKit runs its program
+// again to confine plugins, and any child is still its program between the
+// fork and the exec. 0 for none.
+func topmost(parents map[int]int) int {
+	for pid, parent := range parents {
+		if _, nested := parents[parent]; !nested {
+			return pid
+		}
+	}
+	return 0
+}
+
+// freshEnvironment is env without what belongs to one run of a program: what
+// the AppImage's runtime set for its mount, and what systemd set for its
+// service.
+func freshEnvironment(env []string) []string {
+	var kept []string
+	for _, kv := range env {
+		switch name, _, _ := strings.Cut(kv, "="); name {
+		case "APPIMAGE", "APPDIR", "ARGV0", "OWD",
+			"INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET", "SYSTEMD_EXEC_PID", "MANAGERPID", "MANAGERPIDFDID",
+			"MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES":
+		default:
+			kept = append(kept, kv)
+		}
+	}
+	return kept
 }

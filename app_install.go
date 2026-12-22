@@ -164,13 +164,17 @@ func runAppInstall(args []string, env appEnv) error {
 	if err != nil {
 		return err
 	}
-	// Only now: an install cut off before its restart left BranchKit running
-	// from what this removes, and the restart is about to follow.
-	sweepInstallLeftovers(updates, where.target)
+	leftovers := installLeftovers(updates, where.target)
 	fmt.Fprintf(env.stderr, "Preparing BranchKit %s...\n", file.Version)
 	result, finisher, err := swapInstalledApp(env, host, *file, opts.current)
 	if err != nil {
 		return err
+	}
+	// Only now that a version that runs is in place: one of these can be the
+	// last copy of the one that worked (a failed install's record says so),
+	// or what BranchKit still runs from (a restart that was cut off).
+	for _, dir := range leftovers {
+		os.RemoveAll(dir)
 	}
 	if finisher != nil {
 		// The last record is another install's; the second process writes
@@ -485,13 +489,12 @@ func restartPending(updates string) bool {
 	return false
 }
 
-// sweepInstallLeftovers removes what an install that was cut off (a power
-// loss, a kill) left behind. Under the install lock and with no restart
-// pending, so none of it is another install's.
-func sweepInstallLeftovers(updates, target string) {
-	for _, dir := range append(foldersStarting(filepath.Dir(target), stagingPrefix), foldersStarting(updates, finisherPrefix)...) {
-		os.RemoveAll(dir)
-	}
+// installLeftovers is what earlier installs left behind: one that was cut
+// off (a power loss, a kill), or that could not put the previous version
+// back. Read under the install lock and with no restart pending, so none of
+// it is an install's still going on.
+func installLeftovers(updates, target string) []string {
+	return append(foldersStarting(filepath.Dir(target), stagingPrefix), foldersStarting(updates, finisherPrefix)...)
 }
 
 func foldersStarting(parent, prefix string) []string {

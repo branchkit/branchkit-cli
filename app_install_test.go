@@ -74,6 +74,7 @@ type standInHost struct {
 	pid     int
 	starts  []string // what each start ran
 	detachE error
+	refuse  error // what prepare answers
 	argv    []string
 }
 
@@ -81,8 +82,10 @@ func (h *standInHost) target() string { return h.file }
 
 func (h *standInHost) prepare(file appDownloadResult, staging string) (string, error) {
 	next := filepath.Join(staging, filepath.Base(h.file))
-	_, err := copyWithDigest(file.Path, next, 0o700)
-	return next, err
+	if _, err := copyWithDigest(file.Path, next, 0o700); err != nil {
+		return "", err
+	}
+	return next, h.refuse
 }
 
 func (h *standInHost) running() (appProcess, bool, error) {
@@ -543,6 +546,17 @@ func TestAppInstallFromARelease(t *testing.T) {
 	}
 	unlock()
 
+	// An update that is refused leaves the leftovers: one can hold the last
+	// version that worked.
+	h.refuse = errors.New("it does not run here")
+	if err := runAppInstall([]string{"--current", "0.1.0"}, env); !errors.Is(err, h.refuse) {
+		t.Errorf("a refused update: %v", err)
+	}
+	if _, err := os.Stat(stale); err != nil {
+		t.Errorf("a refused update removed an earlier install's folder: %v", err)
+	}
+	h.refuse = nil
+
 	if err := runAppInstall([]string{"--current", "0.1.0"}, env); err != nil {
 		t.Fatal(err)
 	}
@@ -671,18 +685,38 @@ func TestLockInstallWaits(t *testing.T) {
 
 func TestPIDOfProgram(t *testing.T) {
 	const app = "/Applications/My Apps/BranchKit.app/Contents/MacOS/BranchKit"
-	ps := "  502   300 " + app + "\n" + // another account's
-		"  501   311 " + app + "-helper\n" +
-		"  501   312 /Applications/My Apps/BranchKit.app/Contents/Resources/branchkit-cli\n" +
-		"  501  4242 " + app + "\n"
-	if got, others := pidOfProgram(ps, 501, app); got != 4242 || !others {
-		t.Errorf("pid = %d, others %v, want 4242 and another account's", got, others)
+	ps := "  502   300     1 " + app + "\n" + // another account's
+		"  501   311     1 " + app + "-helper\n" +
+		"  501   312  4242 /Applications/My Apps/BranchKit.app/Contents/Resources/branchkit-cli\n" +
+		"  501    90  4242 " + app + "\n" + // children on their way to being plugins
+		"  501  4242     1 " + app + "\n" +
+		"  501  4243  4242 " + app + "\n"
+	for _, tc := range []struct {
+		uid    int
+		path   string
+		pid    int
+		others bool
+	}{
+		{501, app, 4242, true},
+		{503, app, 0, true},
+		{501, app + "-helper", 311, false},
+		{501, app + "-other", 0, false},
+	} {
+		if pid, others := pidOfProgram(ps, tc.uid, tc.path); pid != tc.pid || others != tc.others {
+			t.Errorf("uid %d, %s: %d, %v, want %d, %v", tc.uid, filepath.Base(tc.path), pid, others, tc.pid, tc.others)
+		}
 	}
-	if got, others := pidOfProgram(ps, 503, app); got != 0 || !others {
-		t.Errorf("another account's app was taken for this one's: %d, %v", got, others)
-	}
-	if got, others := pidOfProgram(ps, 501, app+"-helper"); got != 311 || others {
-		t.Errorf("this account's alone: %d, %v", got, others)
+}
+
+func TestServiceEnvironment(t *testing.T) {
+	got := serviceEnvironment([]string{
+		"XDG_DATA_HOME=/home/t/data", "APPIMAGE_EXTRACT_AND_RUN=1", "TWO=a=b\nc", "EMPTY=",
+		"APPIMAGE=/home/t/Old.AppImage", "APPDIR=/tmp/.mount_x", "INVOCATION_ID=1", "NOTIFY_SOCKET=/x",
+		"BASH_FUNC_which%%=() { :; }", "LESS_TERMCAP_mb=\x1b[1m", "LATIN=\xe9", "nothing",
+	})
+	want := []string{"XDG_DATA_HOME=/home/t/data", "APPIMAGE_EXTRACT_AND_RUN=1", "TWO=a=b\nc", "EMPTY="}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

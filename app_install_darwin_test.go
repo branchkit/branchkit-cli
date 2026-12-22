@@ -125,7 +125,7 @@ func TestMacAppPrepare(t *testing.T) {
 
 // The real process list names this test's own program.
 func TestMacProcessList(t *testing.T) {
-	out, err := systemTool("/bin/ps", "-axo", "uid=,pid=,comm=")
+	out, err := systemTool("/bin/ps", "-axo", "uid=,pid=,ppid=,comm=")
 	if err != nil {
 		t.Fatal(err)
 	}
