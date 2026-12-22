@@ -27,6 +27,9 @@ type appUpdateCheck struct {
 	// "package-manager" (the .deb or .rpm owns the files) or "manual" (a
 	// person, from the release page).
 	Apply string `json:"apply"`
+	// Size is what `app install` would download, in bytes. Left out when it
+	// would not run here or the release does not say.
+	Size int64 `json:"size,omitempty"`
 }
 
 const (
@@ -85,7 +88,7 @@ func runAppCheckUpdates(args []string, env appEnv) error {
 	}
 	out := appUpdateCheck{Current: current, Apply: findAppInstall(env).apply}
 	reached, unreached := 1, 0
-	latest, err := latestAppRelease(env, contract)
+	latest, size, err := latestAppRelease(env, contract)
 	switch {
 	case err != nil:
 		fmt.Fprintf(env.stderr, "WARN: could not check %s: %v\n", contract.Repository, err)
@@ -98,6 +101,9 @@ func runAppCheckUpdates(args []string, env appEnv) error {
 		have, _ := parseSemver(current)
 		next, _ := parseSemver(latest)
 		out.Newer = have.Less(next)
+		if out.Newer && out.Apply == applySelf {
+			out.Size = size
+		}
 	}
 	data, _ := json.Marshal(out)
 	fmt.Fprintln(env.stdout, string(data))
@@ -106,7 +112,8 @@ func runAppCheckUpdates(args []string, env appEnv) error {
 }
 
 // latestAppRelease is the version of the contract repository's latest
-// release, "" when it has none (404) or the latest is not a release the
+// release and the size of its update file for this machine (0: not said),
+// "" when it has none (404) or the latest is not a release the
 // updater takes (a pre-release, a draft, a tag that is not vX.Y.Z), and an
 // error when GitHub could not be asked or gave no readable answer. A body
 // that is not the release JSON counts as unreached: a captive portal's page
@@ -116,16 +123,16 @@ func runAppCheckUpdates(args []string, env appEnv) error {
 // person's GitHub token (githubDo's retry for a private repository) would
 // tie a daily check to their account. A spent anonymous rate limit is an
 // unreached check, retried later.
-func latestAppRelease(env appEnv, contract *releaseContract) (string, error) {
+func latestAppRelease(env appEnv, contract *releaseContract) (string, int64, error) {
 	url := "https://api.github.com/repos/" + contract.Repository + "/releases/latest"
 	req, err := newGitHubRequest(url)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := env.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("could not reach GitHub: %w", err)
+		return "", 0, fmt.Errorf("could not reach GitHub: %w", err)
 	}
 	idle := env.stall
 	if idle == 0 {
@@ -134,26 +141,38 @@ func latestAppRelease(env appEnv, contract *releaseContract) (string, error) {
 	body := guardStalls(resp.Body, idle)
 	defer body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return "", nil
+		return "", 0, nil
 	}
 	if resp.StatusCode >= 300 || resp.StatusCode < 200 {
-		return "", fmt.Errorf("GitHub answered %d", resp.StatusCode)
+		return "", 0, fmt.Errorf("GitHub answered %d", resp.StatusCode)
 	}
 	var release struct {
 		TagName    string `json:"tag_name"`
 		Prerelease bool   `json:"prerelease"`
 		Draft      bool   `json:"draft"`
+		Assets     []struct {
+			Name string `json:"name"`
+			Size int64  `json:"size"`
+		} `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(body, maxReleaseJSONBytes)).Decode(&release); err != nil {
-		return "", fmt.Errorf("read release: %w", err)
+		return "", 0, fmt.Errorf("read release: %w", err)
 	}
 	if release.TagName == "" {
-		return "", fmt.Errorf("read release: no tag_name")
+		return "", 0, fmt.Errorf("read release: no tag_name")
 	}
 	version := strings.TrimPrefix(release.TagName, contract.TagPrefix)
 	if release.Prerelease || release.Draft || release.TagName != contract.tag(version) || !appVersionPattern.MatchString(version) {
 		fmt.Fprintf(env.stderr, "The latest release, %s, is not a release the updater takes; ignored.\n", release.TagName)
-		return "", nil
+		return "", 0, nil
 	}
-	return version, nil
+	if file, err := contract.artifactFor(env.goos, env.goarch, ""); err == nil {
+		name, _ := file.fileName(version, env.goarch)
+		for _, a := range release.Assets {
+			if a.Name == name {
+				return version, max(a.Size, 0), nil
+			}
+		}
+	}
+	return version, 0, nil
 }

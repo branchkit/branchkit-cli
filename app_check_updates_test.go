@@ -99,6 +99,23 @@ func TestAppCheckUpdatesFindsANewerRelease(t *testing.T) {
 	}
 }
 
+// The size is this machine's file's, and said only where app install runs.
+func TestAppCheckUpdatesSaysTheDownloadsSize(t *testing.T) {
+	release := latestIs(`{"tag_name":"v0.2.0","assets":[{"name":"SHA256SUMS","size":1},{"name":"BranchKit-0.2.0-macos-arm64.zip","size":110000000},{"name":"BranchKit-0.2.0-windows-arm64.zip","size":7}]}`)
+	for _, c := range []struct {
+		goos, current string
+		want          int64
+	}{{"darwin", "0.1.0", 110000000}, {"darwin", "0.2.0", 0}, {"windows", "0.1.0", 0}} {
+		run, err := runCheck(t, c.goos, nil, release, "--current", c.current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.out.Size != c.want {
+			t.Errorf("%s at %s: size %d, want %d", c.goos, c.current, run.out.Size, c.want)
+		}
+	}
+}
+
 func TestAppCheckUpdatesSameAndOlderAreNotNewer(t *testing.T) {
 	for _, current := range []string{"0.2.0", "v0.2.0", "0.10.0", "1.0.0"} {
 		run, err := runCheck(t, "windows", nil, latestIs(`{"tag_name":"v0.2.0"}`), "--current="+current)
