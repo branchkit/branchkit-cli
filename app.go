@@ -5,6 +5,7 @@ package main
 // these commands, whose network requests are this open-source CLI's.
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,10 @@ type appEnv struct {
 	host     func(kind, target string) (appHost, error)
 	stdout   io.Writer
 	stderr   io.Writer
+	// ctx ends when the command is asked to stop (nil: never).
+	ctx context.Context
+	// progress takes each step of an install (nil: nothing asked for it).
+	progress func(appProgress) error
 }
 
 // appStallTimeout is how long a download may go without a byte. A release
@@ -136,7 +141,7 @@ func printAppUsage() {
 	fmt.Println("        --kind      which file: the one the updater uses by default (macOS zip,")
 	fmt.Println("                    Windows zip, Linux AppImage); also dmg, deb, rpm")
 	fmt.Println("        --allow-downgrade  fetch an older or equal release, or with no --current")
-	fmt.Println("  install [--version vX.Y.Z] [--current vX.Y.Z]")
+	fmt.Println("  install [--version vX.Y.Z] [--current vX.Y.Z] [--progress]")
 	fmt.Println("        Download and verify a newer release as `app download` does, put it in place")
 	fmt.Println("        of the BranchKit this branchkit-cli ships in (BranchKit.app, or the AppImage)")
 	fmt.Println("        and restart it if it is running. On macOS the update must be signed by the")
@@ -145,4 +150,9 @@ func printAppUsage() {
 	fmt.Println("        to, path, error, at}: state is installed, or restarting when BranchKit was")
 	fmt.Println("        running. updates/last-install.json then holds how it ended: installed, kept")
 	fmt.Println("        (the previous version is back in place, and error says why) or failed.")
+	fmt.Println("        Ctrl-C or SIGTERM stops it and changes nothing, until the new version goes in.")
+	fmt.Println("        --progress  print each step as a line of JSON {phase, done, total}, the result")
+	fmt.Println("                    last, on one line. phase is checking, downloading (done and total")
+	fmt.Println("                    in bytes), preparing, then installing, after which it cannot be")
+	fmt.Println("                    stopped")
 }

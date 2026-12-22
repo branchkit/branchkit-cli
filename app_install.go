@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -153,6 +154,11 @@ type installTimes struct {
 var liveInstallTimes = installTimes{quit: 30 * time.Second, up: 120 * time.Second, gone: 30 * time.Second, poll: 250 * time.Millisecond}
 
 func runAppInstall(args []string, env appEnv) error {
+	args = slices.Clone(args)
+	if i := slices.Index(args, "--progress"); i >= 0 {
+		args = slices.Delete(args, i, i+1)
+		env.progress = progressLines(env.stdout)
+	}
 	opts, err := parseAppDownloadArgs(args, env)
 	if err != nil {
 		return err
@@ -168,6 +174,8 @@ func runAppInstall(args []string, env appEnv) error {
 	if err != nil {
 		return err
 	}
+	env, done := env.stoppable()
+	defer done()
 	updates := filepath.Join(env.appSupport, "updates")
 	if err := os.MkdirAll(updates, 0o700); err != nil {
 		return err
@@ -181,11 +189,17 @@ func runAppInstall(args []string, env appEnv) error {
 		return errInstallBusy
 	}
 
-	file, err := downloadAppRelease(env, opts)
-	if err != nil {
+	if err := env.report(appProgress{Phase: phaseChecking}); err != nil {
 		return err
 	}
+	file, err := downloadAppRelease(env, opts)
+	if err != nil {
+		return env.orStopped(err)
+	}
 	fmt.Fprintf(env.stderr, "Preparing BranchKit %s...\n", file.Version)
+	if err := env.report(appProgress{Phase: phasePreparing}); err != nil {
+		return err
+	}
 	result, finisher, err := swapInstalledApp(env, host, *file, opts.current)
 	if err != nil {
 		return err
@@ -205,6 +219,9 @@ func runAppInstall(args []string, env appEnv) error {
 		}
 	}
 	out, _ := json.MarshalIndent(result, "", "  ")
+	if env.progress != nil {
+		out, _ = json.Marshal(result) // one line, as every other
+	}
 	fmt.Fprintln(env.stdout, string(out))
 	return nil
 }
@@ -235,7 +252,7 @@ func swapInstalledApp(env appEnv, host appHost, file appDownloadResult, from str
 
 	next, err := host.prepare(file, staging)
 	if err != nil {
-		return result, nil, err
+		return result, nil, env.orStopped(err)
 	}
 	app, running, err := host.running()
 	if err != nil {
@@ -251,6 +268,12 @@ func swapInstalledApp(env appEnv, host appHost, file appDownloadResult, from str
 		if workDir, argv, err = prepareFinisher(env, plan); err != nil {
 			return result, nil, err
 		}
+	}
+	// The last moment to stop. Reported before the exchange, not after: a
+	// reader told of it knows that stopping is over.
+	if env.context().Err() != nil || env.report(appProgress{Phase: phaseInstalling}) != nil {
+		err = errInstallStopped
+		return result, nil, err
 	}
 	if err = exchangePaths(target, next); err != nil {
 		return result, nil, host.refused(err)

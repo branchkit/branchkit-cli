@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -402,8 +403,18 @@ const partSuffix = ".part"
 // appGet sends a request through githubDo and guards its body against a
 // connection that stops sending (stallGuard).
 func appGet(env appEnv, req *http.Request) (*http.Response, error) {
-	resp, err := githubDo(env.client, req)
+	resp, err := githubDo(env.client, req.WithContext(env.context()))
 	if err != nil {
+		// url.Error starts with the whole address, which says less to a
+		// person than the host's name. A redirect may have moved to another.
+		var failed *url.Error
+		if errors.As(err, &failed) {
+			host := req.URL.Hostname()
+			if u, perr := url.Parse(failed.URL); perr == nil {
+				host = u.Hostname()
+			}
+			return nil, fmt.Errorf("could not reach %s: %w", host, failed.Err)
+		}
 		return nil, err
 	}
 	idle := env.stall
@@ -501,7 +512,8 @@ func stageVerifiedAsset(env appEnv, asset ghAsset, path, want string) (err error
 		}
 	}()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxAppArtifactBytes+1))
+	meter := &downloadMeter{env: env, at: appProgress{Phase: phaseDownloading, Total: max(resp.ContentLength, 0)}}
+	n, err := io.Copy(io.MultiWriter(tmp, h, meter), io.LimitReader(resp.Body, maxAppArtifactBytes+1))
 	if err != nil {
 		return fmt.Errorf("download %s: %w", asset.Name, err)
 	}

@@ -544,36 +544,43 @@ func TestAppInstallRefusesBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+// releaseInstall is a Mac with BranchKit 0.1.0 installed and r published.
+func releaseInstall(t *testing.T, r *appRelease, out io.Writer) (appEnv, *standInHost) {
+	t.Helper()
+	client, _ := r.feed.serve(t)
+	dir := t.TempDir()
+	h := &standInHost{t: t, file: filepath.Join(dir, "BranchKit.app"), support: filepath.Join(dir, "support")}
+	if err := os.WriteFile(h.file, []byte("good"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := r.env(t, client, h.support, out)
+	env.exe = func() (string, error) {
+		return filepath.Join(h.file, "Contents", "Resources", "branchkit-cli"), nil
+	}
+	env.writable = func(string) bool { return true }
+	env.host = func(kind, target string) (appHost, error) {
+		if kind != "zip" || target != h.file {
+			t.Errorf("host for %s %s", kind, target)
+		}
+		return h, nil
+	}
+	return env, h
+}
+
 // The whole first half against a fake GitHub: verified, put in place, and
 // updates/ left with nothing to install. A second one at the same time is
 // turned away, and what an interrupted one left is cleared.
 func TestAppInstallFromARelease(t *testing.T) {
 	r := newAppRelease(t, nil)
-	client, _ := r.feed.serve(t)
-	dir := t.TempDir()
-	bundle := filepath.Join(dir, "BranchKit.app")
-	exe := filepath.Join(bundle, "Contents", "Resources", "branchkit-cli")
-	support := filepath.Join(dir, "support")
-	h := &standInHost{t: t, file: bundle, support: support}
-	if err := os.WriteFile(bundle, []byte("good"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stale := filepath.Join(dir, stagingPrefix+"stale")
+	var out bytes.Buffer
+	env, h := releaseInstall(t, r, &out)
+	bundle, support := h.file, h.support
+	stale := filepath.Join(filepath.Dir(bundle), stagingPrefix+"stale")
 	if err := os.MkdirAll(filepath.Join(support, "updates", finisherPrefix+"stale"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(stale, 0o700); err != nil {
 		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	env := r.env(t, client, support, &out)
-	env.exe = func() (string, error) { return exe, nil }
-	env.writable = func(string) bool { return true }
-	env.host = func(kind, target string) (appHost, error) {
-		if kind != "zip" || target != bundle {
-			t.Errorf("host for %s %s", kind, target)
-		}
-		return h, nil
 	}
 
 	unlock, err := lockInstall(filepath.Join(support, "updates", appInstallLock), 0)
@@ -900,5 +907,105 @@ func TestCheckRuns(t *testing.T) {
 	}
 	if err := checkRuns(filepath.Join(dir, "missing")); err == nil {
 		t.Error("one that is not there passed")
+	}
+}
+
+// steps takes what `app install --progress` prints, and runs act when a
+// phase is first seen.
+type steps struct {
+	bytes.Buffer
+	seen []string
+	act  func(phase string) error
+}
+
+func (s *steps) Write(p []byte) (int, error) {
+	var line appProgress
+	if err := json.Unmarshal(p, &line); err != nil {
+		return 0, fmt.Errorf("%q is not one line of JSON: %w", p, err)
+	}
+	if line.Phase != "" && (len(s.seen) == 0 || s.seen[len(s.seen)-1] != line.Phase) {
+		s.seen = append(s.seen, line.Phase)
+		if s.act != nil {
+			if err := s.act(line.Phase); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return s.Buffer.Write(p)
+}
+
+func TestAppInstallReportsProgress(t *testing.T) {
+	r := newAppRelease(t, nil)
+	out := &steps{}
+	env, h := releaseInstall(t, r, out)
+	if err := runAppInstall([]string{"--progress", "--current", "0.1.0"}, env); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(out.seen, " "); got != "checking downloading preparing installing" {
+		t.Errorf("phases %q", got)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var res appInstallResult
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &res); err != nil || res.State != installDone || res.To != "0.2.0" {
+		t.Errorf("last line %q: %+v, %v", lines[len(lines)-1], res, err)
+	}
+	size := strconv.Itoa(len(r.zipped))
+	if whole := `{"phase":"downloading","done":` + size + `,"total":` + size + `}`; !strings.Contains(out.String(), whole+"\n") {
+		t.Errorf("no %s in\n%s", whole, out)
+	}
+	if fileText(t, h.file) != string(r.zipped) {
+		t.Error("the release's file is not in place")
+	}
+}
+
+// Asked to stop, by a signal or because its reader is gone, the install
+// changes nothing and leaves nothing beside the app, right up to the
+// exchange. After that it runs to its end.
+func TestAppInstallStops(t *testing.T) {
+	gone := errors.New("broken pipe")
+	for _, phase := range []string{phaseChecking, phaseDownloading, phasePreparing, phaseInstalling} {
+		for how, act := range map[string]func() error{
+			"signal":      func() error { return syscall.Kill(os.Getpid(), syscall.SIGTERM) },
+			"reader gone": func() error { return gone },
+		} {
+			t.Run(phase+", "+how, func(t *testing.T) {
+				r := newAppRelease(t, nil)
+				if phase == phaseDownloading {
+					r.feed.stall = r.zip // so that the stop finds it under way
+				}
+				out := &steps{act: func(p string) error {
+					if p != phase {
+						return nil
+					}
+					return act()
+				}}
+				env, h := releaseInstall(t, r, out)
+				began := time.Now()
+				err := runAppInstall([]string{"--current", "0.1.0", "--progress"}, env)
+				if took := time.Since(began); took > 10*time.Second {
+					t.Errorf("took %s to stop", took)
+				}
+				if phase == phaseInstalling && how == "signal" {
+					if err != nil || fileText(t, h.file) != string(r.zipped) {
+						t.Errorf("err %v, installed %q: past the exchange it finishes", err, fileText(t, h.file))
+					}
+					return
+				}
+				if !errors.Is(err, errInstallStopped) {
+					t.Errorf("error = %v", err)
+				}
+				if fileText(t, h.file) != "good" {
+					t.Error("the installed app changed")
+				}
+				for _, name := range beside(t, h) {
+					if name != appInstallLock && name != "0.2.0" {
+						t.Errorf("left behind: %s", name)
+					}
+				}
+				if parts, _ := filepath.Glob(filepath.Join(h.support, "updates", "*", ".*")); len(parts) != 0 {
+					t.Errorf("partial downloads left: %v", parts)
+				}
+			})
+		}
 	}
 }
