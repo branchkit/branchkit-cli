@@ -113,6 +113,27 @@ type installPlan struct {
 	Staging    string     `json:"staging"`  // the folder holding Previous
 	AppSupport string     `json:"app_support"`
 	App        appProcess `json:"app"`
+	// Leftovers are earlier installs' folders (installLeftovers). They go
+	// only once To has come up: one can hold the last version that worked,
+	// or be what App runs from.
+	Leftovers []string `json:"leftovers,omitempty"`
+}
+
+// folders says whether every folder the second process may delete is one
+// app install makes: its own in updates/, and staging beside the target.
+func (p installPlan) folders(updates, work string) bool {
+	ours := func(dir string) bool {
+		return filepath.Dir(dir) == updates && strings.HasPrefix(filepath.Base(dir), finisherPrefix)
+	}
+	staging := func(dir string) bool {
+		return filepath.Dir(dir) == filepath.Dir(p.Target) && strings.HasPrefix(filepath.Base(dir), stagingPrefix)
+	}
+	for _, dir := range p.Leftovers {
+		if !ours(dir) && !staging(dir) {
+			return false
+		}
+	}
+	return ours(work) && staging(p.Staging) && filepath.Dir(p.Previous) == p.Staging
 }
 
 // installTimes bounds the second process's waits.
@@ -164,17 +185,10 @@ func runAppInstall(args []string, env appEnv) error {
 	if err != nil {
 		return err
 	}
-	leftovers := installLeftovers(updates, where.target)
 	fmt.Fprintf(env.stderr, "Preparing BranchKit %s...\n", file.Version)
 	result, finisher, err := swapInstalledApp(env, host, *file, opts.current)
 	if err != nil {
 		return err
-	}
-	// Only now that a version that runs is in place: one of these can be the
-	// last copy of the one that worked (a failed install's record says so),
-	// or what BranchKit still runs from (a restart that was cut off).
-	for _, dir := range leftovers {
-		os.RemoveAll(dir)
 	}
 	if finisher != nil {
 		// The last record is another install's; the second process writes
@@ -202,6 +216,7 @@ func runAppInstall(args []string, env appEnv) error {
 // was there, and nothing is left beside it.
 func swapInstalledApp(env appEnv, host appHost, file appDownloadResult, from string) (result appInstallResult, finisher func() error, err error) {
 	target := host.target()
+	leftovers := installLeftovers(filepath.Join(env.appSupport, "updates"), target)
 	staging, err := os.MkdirTemp(filepath.Dir(target), stagingPrefix+"*")
 	if err != nil {
 		return result, nil, fmt.Errorf("make a folder beside %s: %w", target, err)
@@ -232,7 +247,7 @@ func swapInstalledApp(env appEnv, host appHost, file appDownloadResult, from str
 	if running {
 		// Made before the exchange, so a failure here changes nothing.
 		plan := installPlan{From: from, To: file.Version, Kind: file.Kind, Target: target,
-			Previous: next, Staging: staging, AppSupport: env.appSupport, App: app}
+			Previous: next, Staging: staging, AppSupport: env.appSupport, App: app, Leftovers: leftovers}
 		if workDir, argv, err = prepareFinisher(env, plan); err != nil {
 			return result, nil, err
 		}
@@ -310,12 +325,10 @@ func runAppFinishInstall(args []string, env appEnv) error {
 	if err := json.Unmarshal(data, &plan); err != nil {
 		return fmt.Errorf("read the plan: %w", err)
 	}
-	// It deletes its own folder and staging when it is done, so it runs only
-	// from the places app install makes for them.
+	// It deletes folders when it is done, so it takes only a plan that names
+	// app install's own.
 	updates, work := filepath.Join(plan.AppSupport, "updates"), filepath.Dir(args[0])
-	if filepath.Dir(work) != updates || !strings.HasPrefix(filepath.Base(work), finisherPrefix) ||
-		filepath.Dir(plan.Staging) != filepath.Dir(plan.Target) || !strings.HasPrefix(filepath.Base(plan.Staging), stagingPrefix) ||
-		filepath.Dir(plan.Previous) != plan.Staging {
+	if !plan.folders(updates, work) {
 		return fmt.Errorf("%s is not a plan app install made", args[0])
 	}
 	host, err := env.host(plan.Kind, plan.Target)
@@ -341,6 +354,9 @@ func runAppFinishInstall(args []string, env appEnv) error {
 	}
 	if result.State == installDone {
 		removeStagedReleases(updates)
+		for _, dir := range plan.Leftovers {
+			os.RemoveAll(dir)
+		}
 	}
 	os.RemoveAll(work)
 	return nil

@@ -219,6 +219,38 @@ func TestFinishInstallPutsThePreviousVersionBack(t *testing.T) {
 	}
 }
 
+func TestAppFinishInstallKeepsEarlierCopies(t *testing.T) {
+	h, plan := swapped(t, "good", "crash")
+	earlier := filepath.Join(filepath.Dir(h.file), stagingPrefix+"earlier")
+	work := filepath.Join(h.support, "updates", finisherPrefix+"1")
+	for _, dir := range []string{earlier, work} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan.Leftovers = []string{earlier}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(work, "plan.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	was := liveInstallTimes
+	liveInstallTimes = testInstallTimes
+	defer func() { liveInstallTimes = was }()
+	if err := runAppFinishInstall([]string{path}, appEnv{stderr: io.Discard, host: func(string, string) (appHost, error) { return h, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileText(t, filepath.Join(h.support, "updates", appInstallRecord)); !strings.Contains(got, installKept) {
+		t.Errorf("recorded %s", got)
+	}
+	if _, err := os.Stat(earlier); err != nil {
+		t.Errorf("an earlier install's folder went with an update that did not start: %v", err)
+	}
+}
+
 // An app that will not quit keeps running as the version it is, and that
 // version is what stays installed.
 func TestFinishInstallLeavesAnAppThatDoesNotQuit(t *testing.T) {
@@ -308,6 +340,10 @@ func TestInstallHandsTheRestartOver(t *testing.T) {
 	if err := h.start(appProcess{}); err != nil {
 		t.Fatal(err)
 	}
+	earlier := filepath.Join(filepath.Dir(h.file), stagingPrefix+"earlier")
+	if err := os.Mkdir(earlier, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	res, finisher, err := swapInstalledApp(env, h, file, "0.1.0")
 	if err != nil || finisher == nil {
 		t.Fatalf("finisher %v, err %v", finisher != nil, err)
@@ -327,6 +363,9 @@ func TestInstallHandsTheRestartOver(t *testing.T) {
 	var plan installPlan
 	if err := json.Unmarshal([]byte(fileText(t, h.argv[3])), &plan); err != nil {
 		t.Fatal(err)
+	}
+	if len(plan.Leftovers) != 1 || plan.Leftovers[0] != earlier {
+		t.Errorf("earlier installs' folders = %q, want %s alone", plan.Leftovers, earlier)
 	}
 	if plan.App.PID != h.pid || plan.Target != h.file || fileText(t, plan.Previous) != "good" || plan.AppSupport != h.support {
 		t.Errorf("plan = %+v", plan)
@@ -546,14 +585,9 @@ func TestAppInstallFromARelease(t *testing.T) {
 	}
 	unlock()
 
-	// An update that is refused leaves the leftovers: one can hold the last
-	// version that worked.
 	h.refuse = errors.New("it does not run here")
 	if err := runAppInstall([]string{"--current", "0.1.0"}, env); !errors.Is(err, h.refuse) {
 		t.Errorf("a refused update: %v", err)
-	}
-	if _, err := os.Stat(stale); err != nil {
-		t.Errorf("a refused update removed an earlier install's folder: %v", err)
 	}
 	h.refuse = nil
 
@@ -570,14 +604,16 @@ func TestAppInstallFromARelease(t *testing.T) {
 	if fileText(t, bundle) != string(r.zipped) {
 		t.Error("the release's file is not in place")
 	}
-	if left := beside(t, h); strings.Join(left, " ") != appInstallLock+" "+appInstallRecord {
+	// Earlier installs' folders stay: nothing has shown that this version
+	// starts, and one of them can hold the last that did.
+	if left := beside(t, h); strings.Join(left, " ") != filepath.Base(stale)+" "+finisherPrefix+"stale "+appInstallLock+" "+appInstallRecord {
 		t.Errorf("left behind: %v", left)
 	}
 	if got := fileText(t, filepath.Join(support, "updates", appInstallRecord)); strings.TrimSpace(got) != strings.TrimSpace(out.String()) {
 		t.Errorf("recorded %s, printed %s", got, out.String())
 	}
 
-	// A restart in progress: nothing of its is touched, and an old one's is.
+	// A restart in progress is left to end; one long cut off is no obstacle.
 	work := filepath.Join(support, "updates", finisherPrefix+"1")
 	if err := os.Mkdir(work, 0o700); err != nil {
 		t.Fatal(err)
@@ -598,9 +634,6 @@ func TestAppInstallFromARelease(t *testing.T) {
 	}
 	if err := runAppInstall([]string{"--current", "0.1.0"}, env); err != nil {
 		t.Errorf("after a restart that was cut off: %v", err)
-	}
-	if _, err := os.Stat(work); !os.IsNotExist(err) {
-		t.Errorf("the cut-off restart's folder is still there (%v)", err)
 	}
 }
 
@@ -627,10 +660,13 @@ func TestAppFinishInstall(t *testing.T) {
 	updates := filepath.Join(h.support, "updates")
 	elsewhere := plan
 	elsewhere.Staging = filepath.Dir(h.file)
+	greedy := plan
+	greedy.Leftovers = []string{h.support}
 	for name, path := range map[string]string{
 		"a plan outside updates":  save(filepath.Join(t.TempDir(), finisherPrefix+"1"), plan),
 		"a plan in updates":       save(updates, plan),
 		"staging that is not one": save(filepath.Join(updates, finisherPrefix+"2"), elsewhere),
+		"leftovers that are not":  save(filepath.Join(updates, finisherPrefix+"4"), greedy),
 	} {
 		if err := runAppFinishInstall([]string{path}, env); err == nil || !strings.Contains(err.Error(), "is not a plan") {
 			t.Errorf("%s: %v", name, err)
@@ -647,6 +683,12 @@ func TestAppFinishInstall(t *testing.T) {
 	if err := os.Mkdir(staged, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Once the new version has come up, earlier installs' folders go too.
+	earlier := filepath.Join(filepath.Dir(h.file), stagingPrefix+"earlier")
+	if err := os.Mkdir(earlier, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plan.Leftovers = []string{earlier}
 	path := save(filepath.Join(updates, finisherPrefix+"3"), plan)
 	if err := runAppFinishInstall([]string{path}, env); err != nil {
 		t.Fatal(err)
@@ -658,7 +700,7 @@ func TestAppFinishInstall(t *testing.T) {
 	if res.State != installDone || res.To != "0.2.0" || res.Error != "" {
 		t.Errorf("recorded %+v", res)
 	}
-	for _, gone := range []string{plan.Staging, staged, filepath.Dir(path)} {
+	for _, gone := range []string{plan.Staging, staged, filepath.Dir(path), earlier} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Errorf("%s is still there (%v)", gone, err)
 		}
